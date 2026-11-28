@@ -22,6 +22,8 @@ dhat-heap = ["dep:dhat"]
 
 [dependencies]
 dhat = { version = "0.3", optional = true }
+mimalloc = { version = "0.1", default-features = false }
+libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
 # Core crates
 orbital-core = { git = "https://github.com/almadar-io/orbital-core", branch = "main", features = ["native"] }
 orbital-core-runtime = { git = "https://github.com/almadar-io/orbital-core", branch = "main", default-features = false }
