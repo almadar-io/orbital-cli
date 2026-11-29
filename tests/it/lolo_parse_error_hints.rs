@@ -30,8 +30,10 @@ fn validate_lolo(lolo: &str, name: &str) -> serde_json::Value {
 
     assert!(
         output.status.success(),
-        "orb validate exited non-zero. stderr:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        "orb validate exited {:?}. stderr:\n{}\nstdout:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
     );
 
     let result: serde_json::Value =
