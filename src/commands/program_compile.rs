@@ -30,7 +30,6 @@ pub(crate) struct CompileRequest<'a> {
 fn mixed_shell(shell: ShellType) -> MixedShell {
     match shell {
         ShellType::Typescript => MixedShell::Typescript,
-        ShellType::Python => MixedShell::Python,
         ShellType::Rust => MixedShell::Rust,
         ShellType::Android => MixedShell::Android,
         ShellType::Ios => MixedShell::Ios,
