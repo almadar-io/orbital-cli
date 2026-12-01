@@ -30,6 +30,10 @@ pub(crate) struct Cli {
 
     #[command(flatten)]
     log: utils::terminal::LogArgs,
+
+    /// The IR version this orb emits, the one a shell must accept (`orbProgram.ir`); read by `orb update` to pick shells.
+    #[arg(long = "ir-version", hide = true)]
+    ir_version: bool,
 }
 
 /// A command's exit status other than success, after it printed its own report.
@@ -55,8 +59,6 @@ pub enum ShellRenderer {
 pub enum ShellType {
     /// TypeScript/React client with a Node server running the app composed with std-http-server
     Typescript,
-    /// Python host running the program on the native kernel
-    Python,
     /// Rust native host running the served program on the kernel, plus Dioxus and TUI clients
     Rust,
     /// Native Android application with Jetpack Compose
@@ -74,7 +76,6 @@ impl ShellType {
     pub(crate) fn program(self) -> &'static str {
         match self {
             ShellType::Typescript => "typescript",
-            ShellType::Python => "python",
             ShellType::Rust => "rust",
             ShellType::Android => "android",
             ShellType::Ios => "ios",
@@ -256,6 +257,10 @@ fn run_command(args: &[String]) -> anyhow::Result<i32> {
         anyhow::bail!(message);
     }
     let cli = Cli::parse_from(std::iter::once("orb".to_string()).chain(args.iter().cloned()));
+    if cli.ir_version {
+        println!("{}", orbital_core::shell_protocol::IR_VERSION);
+        return Ok(0);
+    }
 
     let needs_language_data = !matches!(
         &cli.command,

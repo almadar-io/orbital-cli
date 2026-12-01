@@ -1,6 +1,6 @@
 //! Integration tests for `orb emit`.
 //!
-//! Covers Phase 1 (coarse TS/Python emit) and Phase 2 (`--section` filter)
+//! Covers Phase 1 (coarse TS emit) and Phase 2 (`--section` filter)
 //! from `docs/Almadar_Compiler_Emit_Code.md`. Runs the compiled `orb` binary
 //! via `CARGO_BIN_EXE_orb` — no external crate dependency required.
 
@@ -65,7 +65,7 @@ fn emit_orb_from_lolo_produces_valid_json() {
     );
 }
 
-// --- Phase 1: coarse emit for TS / Python ----------------------------------
+// --- Phase 1: coarse emit for TS ------------------------------------------
 
 #[test]
 fn emit_ts_contains_expected_exports() {
@@ -89,20 +89,13 @@ fn emit_ts_contains_expected_exports() {
     }
 }
 
-// The Python shell runs the served program on the native kernel: it generates the typed models (entities and event
-// payloads) and no state enum or trait class, so `emit py` prints the model files only.
+// The Python shell is retired (P-059): `emit py` is refused and prints no file; `emit_ts_contains_expected_exports` is the control.
 #[test]
-fn emit_py_prints_the_models_and_no_trait_logic_under_the_kernel_host() {
+fn emit_py_is_refused_now_that_the_python_shell_is_retired() {
     let orb = std_modal_orb();
     let (stdout, stderr, ok) = run_orb(&["emit", "py", orb.to_str().unwrap()]);
-    assert!(ok, "emit py failed. stderr:\n{}", stderr);
-    for file in ["// ───── __init__.py ─────", "// ───── entities.py ─────", "// ───── events.py ─────"] {
-        assert!(stdout.contains(file), "expected {file:?} in:\n{stdout}");
-    }
-    assert!(stdout.contains("class ModalRecord:"), "the entity model is generated:\n{stdout}");
-    for absent in ["class ModalRecordModalState(", "class ModalRecordModal:", "class ModalRecordModal("] {
-        assert!(!stdout.contains(absent), "control: no trait logic is generated, found {absent:?} in:\n{stdout}");
-    }
+    assert!(!ok, "emit py must fail. stdout:\n{stdout}");
+    assert!(!stdout.contains("// ───── "), "no file is printed:\n{stdout}\nstderr:\n{stderr}");
 }
 
 // --- Phase 2: section filter ----------------------------------------------
@@ -146,18 +139,6 @@ fn emit_ts_section_entities_excludes_reducers() {
         "entities section should not contain any reducer code"
     );
     assert!(stdout.contains("export interface ModalRecord"));
-}
-
-#[test]
-fn emit_py_section_entities_name_filter_matches_no_file_under_the_kernel_host() {
-    let orb = std_modal_orb();
-    let (stdout, stderr, ok) = run_orb(&["emit", "py", orb.to_str().unwrap(), "--section", "entities.ModalRecord"]);
-    assert!(ok, "emit py failed. stderr:\n{}", stderr);
-    assert!(
-        stderr.contains("matched zero generated files"),
-        "expected the zero-match warning. stderr:\n{stderr}"
-    );
-    assert!(!stdout.contains("class ModalRecord(BaseModel)"), "no entity class is generated:\n{stdout}");
 }
 
 // --- Phase 2: composition of --section with --only ------------------------

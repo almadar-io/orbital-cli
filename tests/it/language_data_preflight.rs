@@ -55,3 +55,23 @@ fn control_a_command_program_on_readable_language_data_is_not_refused_by_the_pre
     assert!(!stderr.contains("ORB_LANGUAGE_DATA_"), "readable language data refused: {stderr}");
     assert!(!stderr.contains("panicked"), "orb panicked: {stderr}");
 }
+
+#[test]
+fn ir_version_prints_the_ir_this_orb_emits_even_where_the_language_data_cannot_be_read() {
+    let dir = project(true);
+    let out = orb(dir.path(), &["--ir-version"]);
+    assert!(out.status.success(), "orb --ir-version failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{}\n", orbital_core::shell_protocol::IR_VERSION));
+}
+
+#[test]
+fn control_the_version_line_keeps_its_shape_so_an_older_std_still_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = orb(dir.path(), &["--version"]);
+    let line = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        line,
+        format!("orb {} (language {})\n", env!("CARGO_PKG_VERSION"), orbital_core::language_data::LANGUAGE_READS),
+        "std-orb-packages, std-orb-language and std-orb-mcp parse this line strictly"
+    );
+}

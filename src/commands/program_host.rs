@@ -35,7 +35,6 @@ fn parsed(path: &Path) -> anyhow::Result<orbital_core::OrbitalSchema> {
 enum PrintTarget {
     Orb,
     Ts,
-    Py,
     Lolo,
     Manifest,
 }
@@ -105,7 +104,7 @@ impl PrintRequest {
             PrintTarget::Orb => self.print_orb(&source, &source_path, printed),
             PrintTarget::Lolo => Ok(printed.write(&lolo_text(&source, &source_path)?, self.output.as_deref())?),
             PrintTarget::Manifest => self.print_manifest(&source, &source_path, printed),
-            PrintTarget::Ts | PrintTarget::Py => self.print_code(&source, &source_path, printed),
+            PrintTarget::Ts => self.print_code(&source, &source_path, printed),
         }
     }
 
@@ -185,7 +184,7 @@ impl PrintRequest {
     }
 
     fn print_code(&self, source: &str, source_path: &str, printed: &mut Printed) -> anyhow::Result<()> {
-        use orbital_lolo::program::generated::{self, CodeTarget, Format, Only, Section};
+        use orbital_lolo::program::generated::{self, Format, Only, Section};
         crate::utils::require_language_data()?;
         let schema = crate::utils::parse_schema_auto(source, source_path)?;
         let mut compiler_options = orbital_compiler::CompilerOptions::from_env();
@@ -194,20 +193,16 @@ impl PrintRequest {
         let module = orbital_compiler::phases::compile_schema(schema, &compiler_options).map_err(|e| anyhow::anyhow!("Schema compilation failed: {e}"))?;
         let options = orbital_compiler::GenerateOptions { compiler: compiler_options, ..Default::default() };
         let program_path = Path::new(source_path);
-        let (target, output) = if self.target == PrintTarget::Ts {
-            let (resolved, _) = orbital_compiler::phases::lazy::resolve_program_with_path(
-                unresolved,
-                &orbital_compiler::CompilerOptions::from_env(),
-                Some(program_path),
-            )
-            .map_err(|e| anyhow::anyhow!("Failed to resolve schema for the browser store: {e}"))?;
-            (CodeTarget::Ts, crate::utils::shell_programs::emit("typescript", &module, Some(resolved), None, program_path, &options, Default::default())?)
-        } else {
-            (CodeTarget::Py, crate::utils::shell_programs::emit("python", &module, None, None, program_path, &options, Default::default())?)
-        };
+        let (resolved, _) = orbital_compiler::phases::lazy::resolve_program_with_path(
+            unresolved,
+            &orbital_compiler::CompilerOptions::from_env(),
+            Some(program_path),
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to resolve schema for the browser store: {e}"))?;
+        let output = crate::utils::shell_programs::emit("typescript", &module, Some(resolved), None, program_path, &options, Default::default())?;
         let section = self.section.as_deref().map(Section::parse).transpose().map_err(|e| anyhow::anyhow!(e))?.unwrap_or(Section::All);
         let only = self.only.as_deref().map(Only::parse_list).transpose().map_err(|e| anyhow::anyhow!(e))?;
-        let files = generated::select(&output.files, &section, only.as_deref(), target);
+        let files = generated::select(&output.files, &section, only.as_deref());
         if files.is_empty() {
             printed.note(&format!("warning: selector {} matched zero generated files", self.section.as_deref().unwrap_or("(default)")));
         }
@@ -220,9 +215,9 @@ impl PrintRequest {
             (None, Some("json")) => Format::Json,
             (None, _) => Format::Stream,
         };
-        let rendered = generated::render(&files, format, target)?;
+        let rendered = generated::render(&files, format)?;
         if self.map && matches!(format, Format::Stream | Format::Markdown | Format::Raw) {
-            self.print_map(source, source_path, target, &files, &rendered, printed)?;
+            self.print_map(source, source_path, &files, &rendered, printed)?;
         }
         printed.write(&rendered, self.output.as_deref())?;
         Ok(())
@@ -232,14 +227,13 @@ impl PrintRequest {
         &self,
         orb_source: &str,
         orb_path: &str,
-        target: orbital_lolo::program::generated::CodeTarget,
         files: &[&orbital_core::generate::GeneratedFile],
         rendered: &str,
         printed: &mut Printed,
     ) -> anyhow::Result<()> {
         use base64::Engine;
         let spans = orbital_lolo::orb_json::OrbSpans::scan(orb_source);
-        let anchor = files.iter().find_map(|f| orbital_lolo::program::generated::anchor(f, target).and_then(|(kind, name)| spans.lookup(kind, &name)));
+        let anchor = files.iter().find_map(|f| orbital_lolo::program::generated::anchor(f).and_then(|(kind, name)| spans.lookup(kind, &name)));
         match (self.output.as_deref(), anchor) {
             (Some(out), Some(range)) => {
                 let mut map_path = out.as_os_str().to_owned();
@@ -250,7 +244,7 @@ impl PrintRequest {
                 printed.note(&format!("source map: {}", map_path.display()));
             }
             (Some(_), None) => printed.note("warning: --map: no tracked node found in selected files; map skipped"),
-            (None, Some(range)) if target == orbital_lolo::program::generated::CodeTarget::Ts => {
+            (None, Some(range)) => {
                 let map = orbital_lolo::orb_json::source_map_v3(rendered, orb_source, orb_path, &range);
                 let b64 = base64::engine::general_purpose::STANDARD.encode(map.as_bytes());
                 printed.stdout.push_str(&format!("//# sourceMappingURL=data:application/json;base64,{b64}\n"));
@@ -1357,7 +1351,7 @@ impl ProgramHost {
         )?;
         let target: PrintTarget = options
             .choice("target")?
-            .ok_or_else(|| failure("program/print: `target` must be orb, lolo, ts, py or manifest"))?;
+            .ok_or_else(|| failure("program/print: `target` must be orb, lolo, ts or manifest"))?;
         let path = options.absolute("path", "target")?;
         let (sign_key, key_id) = (options.path("signKey")?, options.text("keyId")?);
         if sign_key.is_some() != key_id.is_some() {
