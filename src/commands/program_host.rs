@@ -6,6 +6,7 @@
 
 use crate::reflect::{self, DescribeTarget};
 use orbital_core::effects::executor::{SubstrateFailure, SubstrateHandler};
+use orbital_core::operator_options::{BehaviorCatalogOptions, BehaviorCatalogScope, OptionError, ProgramReadInspection};
 use orbital_core::Value;
 use std::path::{Path, PathBuf};
 
@@ -571,9 +572,31 @@ fn from_json(value: serde_json::Value) -> Result<Value, SubstrateFailure> {
     orbital_core::json_value::from_json_value(&value).map_err(|e| failure(e.to_string()))
 }
 
-/// The `program/read` modes `options` turns on, in the order they are documented.
-fn read_modes(options: Option<&Value>) -> Vec<&'static str> {
-    ["stamp", "inspect", "embeds", "resolve", "references", "findings"].into_iter().filter(|mode| option_flag(options, mode) == Some(true)).collect()
+/// The `program/read` modes `inspection` turns on, in the order they are documented.
+fn read_modes(inspection: &ProgramReadInspection) -> Vec<&'static str> {
+    [
+        ("stamp", inspection.stamp),
+        ("inspect", inspection.inspect),
+        ("embeds", inspection.embeds),
+        ("resolve", inspection.resolve),
+        ("references", inspection.references),
+        ("findings", inspection.findings),
+    ]
+    .into_iter()
+    .filter(|(_, on)| *on == Some(true))
+    .map(|(mode, _)| mode)
+    .collect()
+}
+
+fn refused(error: OptionError) -> SubstrateFailure {
+    failure(error.to_string())
+}
+
+/// `path` as an absolute path, or the refusal naming the `form` that needs it.
+fn absolute_path(op: &str, path: Option<&str>, form: &str) -> Result<PathBuf, SubstrateFailure> {
+    path.map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| failure(format!("{op}: `{form}` needs the program's absolute `path`")))
 }
 
 /// A boolean option of an op's options argument; absent or not a boolean is `None`.
@@ -1083,7 +1106,7 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
             replay_kernel = RuntimeKernel::new(
                 orbital_core::RuntimeEnvironment::Server,
                 std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
-                orbital_core::KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
+                orbital_core::KernelConfig { clock: Some(clock.dispatch_clock()), test_hosts: true, ..Default::default() },
             );
             replay_kernel.register_schema(resolved).map_err(|e| anyhow::anyhow!("Failed to register {}: {e}", path.display()))?;
             &replay_kernel
@@ -1248,45 +1271,23 @@ impl ProgramHost {
     /// behaviors or locales is not refused (the lint input reads programs this way); with `output` it is the same read without `text` in the answer.
     /// `owners: true` (with `text: false`, no `output`) adds `owners`, the root program's owners fact in `program/inputs { owners: true }`'s shape,
     /// from a kernel the program is only registered in: nothing of it runs.
-    fn read_resolved(options: &serde_json::Value) -> Result<Value, SubstrateFailure> {
-        let path = options
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .map(std::path::Path::new)
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| failure("program/read: `resolve` needs the program's absolute `path`"))?;
-        let output = match options.get("output") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(out)) => Some(std::path::PathBuf::from(out)),
-            Some(_) => return Err(failure("program/read: `output` must be a path")),
+    fn read_resolved(inspection: &ProgramReadInspection) -> Result<Value, SubstrateFailure> {
+        let path = absolute_path("program/read", inspection.path.as_deref(), "resolve")?;
+        let path = path.as_path();
+        let output = inspection.output.as_deref().map(PathBuf::from);
+        let text_off = output.is_none() && inspection.text == Some(false);
+        let answered = |asked: Option<bool>, field: &str| match asked {
+            None | Some(false) => Ok(false),
+            Some(true) if text_off => Ok(true),
+            Some(true) => Err(failure(format!("program/read: `{field}` answers with `text: false` and no `output`"))),
         };
-        let placements = match options.get("placements") {
-            None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
-            Some(serde_json::Value::Bool(true)) if output.is_none() && options.get("text") == Some(&serde_json::Value::Bool(false)) => true,
-            Some(serde_json::Value::Bool(true)) => return Err(failure("program/read: `placements` answers with `text: false` and no `output`")),
-            Some(_) => return Err(failure("program/read: `placements` must be a boolean")),
-        };
-        let owners = match options.get("owners") {
-            None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
-            Some(serde_json::Value::Bool(true)) if output.is_none() && options.get("text") == Some(&serde_json::Value::Bool(false)) => true,
-            Some(serde_json::Value::Bool(true)) => return Err(failure("program/read: `owners` answers with `text: false` and no `output`")),
-            Some(_) => return Err(failure("program/read: `owners` must be a boolean")),
-        };
-        let load_check = match options.get("loadCheck") {
-            None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
-            Some(serde_json::Value::Bool(true)) if output.is_none() && options.get("text") == Some(&serde_json::Value::Bool(false)) => true,
-            Some(serde_json::Value::Bool(true)) => return Err(failure("program/read: `loadCheck` answers with `text: false` and no `output`")),
-            Some(_) => return Err(failure("program/read: `loadCheck` must be a boolean")),
-        };
-        let with_text = match options.get("text") {
-            None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(true)) => true,
-            Some(serde_json::Value::Bool(false)) if output.is_none() => {
-                return resolved_value_with(path, placements, owners, load_check)
-                    .map_err(|e| failure(format!("program/read: {e}")));
-            }
-            Some(serde_json::Value::Bool(false)) => false,
-            Some(_) => return Err(failure("program/read: `text` must be a boolean")),
-        };
+        let placements = answered(inspection.placements, "placements")?;
+        let owners = answered(inspection.owners, "owners")?;
+        let load_check = answered(inspection.load_check, "loadCheck")?;
+        if text_off {
+            return resolved_value_with(path, placements, owners, load_check).map_err(|e| failure(format!("program/read: {e}")));
+        }
+        let with_text = inspection.text != Some(false);
         let read = resolved_read(path, output.as_deref())
             .map_err(|e| failure(format!("program/read: {e}")))?;
         let program: Value = orbital_core::json_value::program_from_json(read.text.as_bytes()).map_err(|e| failure(e.to_string()))?;
@@ -1306,13 +1307,12 @@ impl ProgramHost {
 
     /// `program/read { stamp: true, path, prior?, imports?, output? }`: what `orb stamp` prints, as `{ program, text }`;
     /// with `output` the stamped text is written to that file (as `--output`) and printed by nobody.
-    fn read_stamped(options: &serde_json::Value) -> Result<Value, SubstrateFailure> {
-        let options = Options::of("program/read", options)?;
-        options.only("stamp", &["stamp", "path", "prior", "imports", "output"])?;
-        let path = options.absolute("path", "stamp")?;
-        let prior = options.path("prior")?;
-        let imports = options.path("imports")?;
-        let output = options.path("output")?;
+    fn read_stamped(options: &serde_json::Value, inspection: &ProgramReadInspection) -> Result<Value, SubstrateFailure> {
+        Options::of("program/read", options)?.only("stamp", &["stamp", "path", "prior", "imports", "output"])?;
+        let path = absolute_path("program/read", inspection.path.as_deref(), "stamp")?;
+        let prior = inspection.prior.as_deref().map(PathBuf::from);
+        let imports = inspection.imports.as_deref().map(PathBuf::from);
+        let output = inspection.output.as_deref().map(PathBuf::from);
         let text = stamped_json(&path, prior.as_deref(), imports.as_deref())
             .map_err(|e| failure(format!("program/read: {e}")))?;
         if let Some(out) = &output {
@@ -1329,10 +1329,9 @@ impl ProgramHost {
     /// `{ kind, alias, name, path, callSite, declaration }`: the reference as written, and its declaration addressed as
     /// `{ file, index }` (an orbital), `{ file, orbital, trait }` (a trait of that file's orbital) or, for a `uses`, the
     /// import's app-level config.
-    fn read_references(options: &serde_json::Value) -> Result<Value, SubstrateFailure> {
-        let options = Options::of("program/read", options)?;
-        options.only("references", &["references", "path"])?;
-        let path = options.absolute("path", "references")?;
+    fn read_references(options: &serde_json::Value, inspection: &ProgramReadInspection) -> Result<Value, SubstrateFailure> {
+        Options::of("program/read", options)?.only("references", &["references", "path"])?;
+        let path = absolute_path("program/read", inspection.path.as_deref(), "references")?;
         let (program, answer) = referenced_program(&path)
             .map_err(|e| failure(format!("program/read: {e}")))?;
         let files = orbital_core::value_serialize::to_value(&answer.files).map_err(|e| failure(e.to_string()))?;
@@ -1526,16 +1525,12 @@ impl ProgramHost {
     /// topics view are std's (`std-orb-behaviors`, `std-orb-vectors`). `texts: true` adds the facts the
     /// embedding texts read: `name`, `rank` and `textOrder` (the package's first-mention place and the row's path order), `defaultEntityName`, `connectableEvents` and the raw `capabilitiesText`.
     fn catalog(scope: Option<&Value>, options: Option<&Value>) -> Result<Value, SubstrateFailure> {
-        let json = scope.map(to_json).unwrap_or(serde_json::Value::Null);
-        let strings = |key: &str| -> Option<Vec<String>> {
-            json.get(key).and_then(serde_json::Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-        };
-        let Some(paths) = strings("paths") else {
-            return Err(failure("behavior/catalog: paths: expected a list of registry folders"));
-        };
-        let exposure = strings("exposure").unwrap_or_default();
-        let with_traits = option_flag(options, "traits") != Some(false);
-        let with_texts = option_flag(options, "texts") == Some(true);
+        let scope = BehaviorCatalogScope::read(scope).map_err(refused)?;
+        let options = BehaviorCatalogOptions::read(options).map_err(refused)?;
+        let paths = scope.paths;
+        let exposure = scope.exposure.unwrap_or_default();
+        let with_traits = options.traits != Some(false);
+        let with_texts = options.texts == Some(true);
         let started = std::time::Instant::now();
         // A plain listing needs only path and header facts; traits and the embedding texts need the lowered program.
         let depth = if with_traits || with_texts { reflect::RowDepth::Program } else { reflect::RowDepth::Header };
@@ -2249,48 +2244,48 @@ impl SubstrateHandler for ProgramHost {
 impl ProgramHost {
     fn run_op(&self, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure> {
         match op {
-            "program/read" => match args.first() {
-                Some(Value::String(_)) if read_modes(args.get(1)).len() > 1 => Err(failure(format!(
-                    "program/read: unsupported option \"{}\" with `{}`: one of inspect, embeds, resolve, stamp, references, findings per call",
-                    read_modes(args.get(1))[1],
-                    read_modes(args.get(1))[0]
-                ))),
-                Some(Value::String(text)) if option_flag(args.get(1), "inspect") == Some(true) => {
-                    let options = to_json(&args[1]);
-                    super::program_inspect::inspect(text, &options).and_then(from_json)
-                }
-                Some(Value::String(text)) if option_flag(args.get(1), "embeds") == Some(true) => {
-                    let embeds = orbital_lolo::embeds::inline_embeds(text)
-                        .map_err(|e| failure(format!("program/read: {e}")))?;
-                    serialized(&embeds)
-                }
-                Some(Value::String(text)) if option_flag(args.get(1), "findings") == Some(true) => {
-                    let found: Vec<serde_json::Value> = crate::utils::validation::source_findings(text)
-                        .into_iter()
-                        .map(|f| {
-                            serde_json::json!({
-                                "code": f.code,
-                                "path": f.path,
-                                "message": f.message,
-                                "suggestion": f.suggestion.unwrap_or_default(),
-                                "severity": "warning",
+            "program/read" => {
+                let inspection = ProgramReadInspection::read(args.get(1)).map_err(refused)?;
+                let modes = read_modes(&inspection);
+                match args.first() {
+                    Some(Value::String(_)) if modes.len() > 1 => Err(failure(format!(
+                        "program/read: unsupported option \"{}\" with `{}`: one of inspect, embeds, resolve, stamp, references, findings per call",
+                        modes[1],
+                        modes[0]
+                    ))),
+                    Some(Value::String(text)) if inspection.inspect == Some(true) => {
+                        let options = to_json(&args[1]);
+                        super::program_inspect::inspect(text, &options).and_then(from_json)
+                    }
+                    Some(Value::String(text)) if inspection.embeds == Some(true) => {
+                        let embeds = orbital_lolo::embeds::inline_embeds(text)
+                            .map_err(|e| failure(format!("program/read: {e}")))?;
+                        serialized(&embeds)
+                    }
+                    Some(Value::String(text)) if inspection.findings == Some(true) => {
+                        let found: Vec<serde_json::Value> = crate::utils::validation::source_findings(text)
+                            .into_iter()
+                            .map(|f| {
+                                serde_json::json!({
+                                    "code": f.code,
+                                    "path": f.path,
+                                    "message": f.message,
+                                    "suggestion": f.suggestion.unwrap_or_default(),
+                                    "severity": "warning",
+                                })
                             })
-                        })
-                        .collect();
-                    from_json(serde_json::Value::Array(found))
+                            .collect();
+                        from_json(serde_json::Value::Array(found))
+                    }
+                    Some(Value::String(_)) if inspection.resolve == Some(true) => Self::read_resolved(&inspection),
+                    Some(Value::String(_)) if inspection.references == Some(true) => {
+                        Self::read_references(&to_json(&args[1]), &inspection)
+                    }
+                    Some(Value::String(_)) if inspection.stamp == Some(true) => Self::read_stamped(&to_json(&args[1]), &inspection),
+                    Some(Value::String(text)) => self.read(text),
+                    _ => Err(failure("program/read: expected .lolo text")),
                 }
-                Some(Value::String(_)) if option_flag(args.get(1), "resolve") == Some(true) => {
-                    Self::read_resolved(&to_json(&args[1]))
-                }
-                Some(Value::String(_)) if option_flag(args.get(1), "references") == Some(true) => {
-                    Self::read_references(&to_json(&args[1]))
-                }
-                Some(Value::String(_)) if option_flag(args.get(1), "stamp") == Some(true) => {
-                    Self::read_stamped(&to_json(&args[1]))
-                }
-                Some(Value::String(text)) => self.read(text),
-                _ => Err(failure("program/read: expected .lolo text")),
-            },
+            }
             "program/print" if has_option(args.get(1), "target") => Self::print_target(&to_json(&args[1])),
             "program/print" => match PrintSource::of(args.get(1))? {
                 Some(source) => source.print(),
