@@ -1405,7 +1405,7 @@ orbital SplitOrbital {{
                 .replace("id : string!\n  }", "id : string!\n    n : number = 0\n  }")
                 .replace(
                     "      STARTED -> ready\n",
-                    "      STARTED -> ready\n        (set @entity.n (array/first [1] 0))\n",
+                    "      STARTED -> ready\n        (set @entity.n (time/diff \"not a date\" \"nor this\"))\n",
                 );
             let program = run_fixture("split-fail", &failing);
             let CommandAnswer { code, body: out, .. } =
