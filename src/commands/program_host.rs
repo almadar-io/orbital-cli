@@ -373,13 +373,15 @@ pub(crate) fn resolve_vectors(
 /// The resolved program at `path` and each `uses lazy` behavior split off it, as `{ program, lazy: [{ orbital, program }] }`,
 /// keys in declaration order; nothing is written, so a program with lazy behaviors or locales is not refused.
 pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Value> {
-    resolved_value_with(path, placements, false)
+    resolved_value_with(path, placements, false, false)
 }
 
 /// [`resolved_value`], with `owners`: the kernel's owners fact of the root program (`program/inputs { owners: true }`'s
 /// shape, EXEC-CONC-10), from the program registered in a kernel of its own that runs nothing: no `INIT`, no `$MOUNT`,
-/// no tick, no seed, no host ask.
-pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool) -> anyhow::Result<Value> {
+/// no tick, no seed, no host ask. With `load_check`: `loadCheck: [{ program, findings }]`, the kernel's check at load
+/// (EXEC-LOAD-3) of the root program and of each lazy one, every finding a validation error (`code`, `path`, `message`,
+/// `entity?`, `field?`); nothing is registered.
+pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, load_check: bool) -> anyhow::Result<Value> {
     use orbital_compiler::phases::lazy::resolved_value as canonical;
     use orbital_core::value_serialize::to_value;
     let (entry, lazy) = super::dev::resolved_with_lazy(path)?;
@@ -392,6 +394,21 @@ pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool) -
     let schemas: Vec<&orbital_core::OrbitalSchema> = std::iter::once(resolved).chain(lazy.iter().map(|child| &child.schema)).collect();
     let programs: Vec<&Value> = std::iter::once(&program).chain(children.iter().map(|(_, child)| child)).collect();
     let placed = if placements { Some(effect_placements_value(&schemas, &programs)?) } else { None };
+    let checked = if load_check {
+        let checked = schemas
+            .iter()
+            .map(|schema| {
+                let findings = to_value(&orbital_core::runtime::kernel::load_check::check(schema))?;
+                Ok(Value::object(orbital_core::ValueMap::from_iter([
+                    ("program".into(), Value::String(schema.name.clone().into())),
+                    ("findings".into(), findings),
+                ])))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Some(Value::array(checked))
+    } else {
+        None
+    };
     let lazy = children
         .into_iter()
         .map(|(orbital, child)| Value::object(orbital_core::ValueMap::from_iter([("orbital".into(), orbital), ("program".into(), child)])))
@@ -402,6 +419,9 @@ pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool) -
     }
     if owners {
         answer.insert("owners".into(), owners_fact_of(resolved.clone()).map_err(|e| anyhow::anyhow!("Failed to register {}: {e}", path.display()))?);
+    }
+    if let Some(checked) = checked {
+        answer.insert("loadCheck".into(), checked);
     }
     Ok(Value::object(answer))
 }
@@ -1252,10 +1272,16 @@ impl ProgramHost {
             Some(serde_json::Value::Bool(true)) => return Err(failure("program/read: `owners` answers with `text: false` and no `output`")),
             Some(_) => return Err(failure("program/read: `owners` must be a boolean")),
         };
+        let load_check = match options.get("loadCheck") {
+            None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
+            Some(serde_json::Value::Bool(true)) if output.is_none() && options.get("text") == Some(&serde_json::Value::Bool(false)) => true,
+            Some(serde_json::Value::Bool(true)) => return Err(failure("program/read: `loadCheck` answers with `text: false` and no `output`")),
+            Some(_) => return Err(failure("program/read: `loadCheck` must be a boolean")),
+        };
         let with_text = match options.get("text") {
             None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(true)) => true,
             Some(serde_json::Value::Bool(false)) if output.is_none() => {
-                return resolved_value_with(path, placements, owners)
+                return resolved_value_with(path, placements, owners, load_check)
                     .map_err(|e| failure(format!("program/read: {e}")));
             }
             Some(serde_json::Value::Bool(false)) => false,
@@ -2453,6 +2479,27 @@ orbital O {
         assert!(plain.get("owners").is_none(), "control: no option, no owners: {plain}");
         let refused = read(serde_json::json!({ "resolve": true, "owners": true, "path": file.display().to_string() })).unwrap_err();
         assert!(refused.message.contains("`owners` answers with `text: false`"), "{}", refused.message);
+    }
+
+    // K2 (EXEC-LOAD-3): the corpus count reads the kernel's check at load through the door the lint input already uses.
+    #[test]
+    fn read_with_resolve_and_load_check_answers_the_kernels_findings_without_registering() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("checked.lolo");
+        std::fs::write(&file, OWNERS.replacen("id : string!\n  }", "id : string!\n    seenAt : instant! = 0\n  }", 1)).unwrap();
+        let read = |options: serde_json::Value| ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(options).unwrap()]);
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "loadCheck": true, "path": file.display().to_string() })).expect("resolves"));
+        let root = &answer["loadCheck"][0];
+        let schema = super::super::dev::resolved_file(&file).expect("resolves").schema().clone();
+        assert_eq!(root["program"], serde_json::json!(schema.name));
+        let findings = root["findings"].as_array().expect("findings");
+        assert!(findings.iter().any(|f| f["code"] == "ORB_LOAD_DEFAULT_MISFIT" && f["field"] == "seenAt"), "{answer}");
+        assert_eq!(root["findings"], serde_json::to_value(orbital_core::runtime::kernel::load_check::check(&schema)).unwrap(), "the kernel's own check, one shape");
+        let plain = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": file.display().to_string() })).expect("resolves"));
+        assert!(plain.get("loadCheck").is_none(), "control: no option, no findings: {plain}");
+        let refused = read(serde_json::json!({ "resolve": true, "loadCheck": true, "path": file.display().to_string() })).unwrap_err();
+        assert!(refused.message.contains("`loadCheck` answers with `text: false`"), "{}", refused.message);
     }
 
     #[test]
