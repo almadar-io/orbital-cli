@@ -373,6 +373,13 @@ pub(crate) fn resolve_vectors(
 /// The resolved program at `path` and each `uses lazy` behavior split off it, as `{ program, lazy: [{ orbital, program }] }`,
 /// keys in declaration order; nothing is written, so a program with lazy behaviors or locales is not refused.
 pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Value> {
+    resolved_value_with(path, placements, false)
+}
+
+/// [`resolved_value`], with `owners`: the kernel's owners fact of the root program (`program/inputs { owners: true }`'s
+/// shape, EXEC-CONC-10), from the program registered in a kernel of its own that runs nothing: no `INIT`, no `$MOUNT`,
+/// no tick, no seed, no host ask.
+pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool) -> anyhow::Result<Value> {
     use orbital_compiler::phases::lazy::resolved_value as canonical;
     use orbital_core::value_serialize::to_value;
     let (entry, lazy) = super::dev::resolved_with_lazy(path)?;
@@ -393,7 +400,22 @@ pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Va
     if let Some(placed) = placed {
         answer.insert("placements".into(), placed);
     }
+    if owners {
+        answer.insert("owners".into(), owners_fact_of(resolved.clone()).map_err(|e| anyhow::anyhow!("Failed to register {}: {e}", path.display()))?);
+    }
     Ok(Value::object(answer))
+}
+
+/// The owners fact of `schema` as the kernel computes it, from a kernel the program is only registered in.
+pub(crate) fn owners_fact_of(schema: orbital_core::OrbitalSchema) -> Result<Value, orbital_core::runtime::KernelError> {
+    use orbital_core::runtime::{EntitySource, InMemoryEntityCache, RuntimeKernel};
+    let kernel = RuntimeKernel::new(
+        orbital_core::RuntimeEnvironment::Server,
+        std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
+        orbital_core::KernelConfig::default(),
+    );
+    kernel.register_schema(schema)?;
+    Ok(kernel.owners_fact())
 }
 
 /// Where the kernel runs each call of `programs` (the root and each lazy child) that its registry site puts on the server
@@ -1204,6 +1226,8 @@ impl ProgramHost {
     /// and writes, as `{ program, text, loadedResolved, programPath?, catalogs? }` (`loadedResolved`: the source carried the `resolved` stamp, EXEC-LOAD-1, and is answered as it was read, `output` unwritten; `programPath`: the source when it was resolved, `output` when written, absent in memory); the file at the absolute `path` is read, not `text`. A program that declares locales and has no `output` answers each locale's merged catalog in `catalogs` (locale to qualified key to message) and writes nothing.
     /// `text: false` without `output` answers `{ program, lazy: [{ orbital, program }] }` and writes nothing, so a program with lazy
     /// behaviors or locales is not refused (the lint input reads programs this way); with `output` it is the same read without `text` in the answer.
+    /// `owners: true` (with `text: false`, no `output`) adds `owners`, the root program's owners fact in `program/inputs { owners: true }`'s shape,
+    /// from a kernel the program is only registered in: nothing of it runs.
     fn read_resolved(options: &serde_json::Value) -> Result<Value, SubstrateFailure> {
         let path = options
             .get("path")
@@ -1222,10 +1246,16 @@ impl ProgramHost {
             Some(serde_json::Value::Bool(true)) => return Err(failure("program/read: `placements` answers with `text: false` and no `output`")),
             Some(_) => return Err(failure("program/read: `placements` must be a boolean")),
         };
+        let owners = match options.get("owners") {
+            None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
+            Some(serde_json::Value::Bool(true)) if output.is_none() && options.get("text") == Some(&serde_json::Value::Bool(false)) => true,
+            Some(serde_json::Value::Bool(true)) => return Err(failure("program/read: `owners` answers with `text: false` and no `output`")),
+            Some(_) => return Err(failure("program/read: `owners` must be a boolean")),
+        };
         let with_text = match options.get("text") {
             None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(true)) => true,
             Some(serde_json::Value::Bool(false)) if output.is_none() => {
-                return resolved_value(path, placements)
+                return resolved_value_with(path, placements, owners)
                     .map_err(|e| failure(format!("program/read: {e}")));
             }
             Some(serde_json::Value::Bool(false)) => false,
@@ -2402,6 +2432,27 @@ orbital O {
         let expected = resolved_read(&file, None).map(|r| r.text).expect("orb resolve");
         assert_eq!(answer["text"], serde_json::Value::String(expected.clone()));
         assert_eq!(answer["program"], orbital_core::json_value::program_from_json::<serde_json::Value>(expected.as_bytes()).unwrap());
+    }
+
+    const OWNERS: &str = "app owners-read [\n  version: \"1.0.0\"\n]\n\norbital Shop {\n  entity Cart [runtime] {\n    id : string!\n  }\n\n  trait View -> Cart {\n    initial: idle\n    state idle {\n      GO -> idle\n        (emit ASK { })\n    }\n    emits {\n      ASK -> external { }\n    }\n  }\n\n  trait Desk -> Cart {\n    initial: idle\n    state idle {\n      INIT -> booted\n        (emit WORK { key: \"r1\" })\n      ASK -> idle\n        (emit WORK { key: \"r1\" })\n    }\n    state booted {\n      INIT -> booted\n      ASK -> booted\n    }\n    emits {\n      WORK -> external { key : string! }\n    }\n    listens {\n      View.ASK -> ASK\n    }\n  }\n\n  trait Line -> Cart {\n    initial: idle\n    state idle {\n      WORK -> idle\n    }\n    listens {\n      Desk.WORK -> WORK per @payload.key\n    }\n  }\n\n  page boot as Back -> Desk, Line\n  page \"/\" as Home -> View\n}\n";
+
+    // P-058 owner ruling 2026-12-01: the lint index reads each trait's owner class and the delivery edges from the kernel.
+    #[test]
+    fn read_with_resolve_and_owners_answers_the_kernels_owners_fact_without_running_the_program() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("owners.lolo");
+        std::fs::write(&file, OWNERS).unwrap();
+        let read = |options: serde_json::Value| ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(options).unwrap()]);
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "owners": true, "path": file.display().to_string() })).expect("resolves"));
+        let owner = |name: &str| answer["owners"]["traits"].as_array().expect("owners.traits").iter().find(|t| t["trait"] == name).unwrap_or_else(|| panic!("no {name}: {answer}"))["owner"].clone();
+        assert_eq!((owner("View"), owner("Desk"), owner("Line")), (serde_json::json!("session"), serde_json::json!("shared"), serde_json::json!("row")));
+        let schema = super::super::dev::resolved_file(&file).expect("resolves").schema().clone();
+        assert_eq!(answer["owners"], json(&owners_fact_of(schema).expect("registers")), "the kernel's own fact, one shape");
+        let plain = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": file.display().to_string() })).expect("resolves"));
+        assert!(plain.get("owners").is_none(), "control: no option, no owners: {plain}");
+        let refused = read(serde_json::json!({ "resolve": true, "owners": true, "path": file.display().to_string() })).unwrap_err();
+        assert!(refused.message.contains("`owners` answers with `text: false`"), "{}", refused.message);
     }
 
     #[test]
