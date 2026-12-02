@@ -6,8 +6,8 @@ use super::{
 };
 use crate::{SourcePosition, ValidationJsonError, ValidationJsonOutput, ValidationJsonWarning, ValidationStats};
 use orbital_compiler::phases::validation::report::{
-    passes, validate_parsed, Finding, FindingSeverity, ProgramFinding, Report, SourceLocator, SourcePosition as Position, SourceSpan,
-    ValidationInput,
+    passes, prepare_parsed, report_with_findings, validate_parsed, CoreParts, Finding, FindingSeverity, ProgramFinding, Report,
+    SourceLocator, SourcePosition as Position, SourceSpan, ValidationInput,
 };
 
 struct LoloLocator<'a>(&'a orbital_lolo::LoloSourceMap);
@@ -158,8 +158,96 @@ fn parsed(path: &std::path::Path, program_findings: &[ProgramFinding]) -> Result
     }
 }
 
+/// A program's report up to the lint's findings, with the source it was read from and every file the work read.
+struct Prepared {
+    content: String,
+    source_map: Option<orbital_lolo::LoloSourceMap>,
+    parts: CoreParts,
+    reads: orbital_core::read_set::ReadSet,
+}
+
+type PreparedKey = (std::path::PathBuf, Option<std::path::PathBuf>, Option<std::path::PathBuf>);
+type PreparedCell = std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<Prepared>>>>;
+
+/// The report a `prepare` asked for, by program, held until the next report of that program takes it.
+static PREPARED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PreparedKey, PreparedCell>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn prepared_key(path: &std::path::Path, patterns_path: Option<&std::path::Path>, services_path: Option<&std::path::Path>) -> PreparedKey {
+    (path.to_path_buf(), patterns_path.map(std::path::Path::to_path_buf), services_path.map(std::path::Path::to_path_buf))
+}
+
+/// The program at `path` validated up to the lint's findings; `None` when it does not get that far (unread, unparsed,
+/// refused), which the full report answers itself.
+fn prepare(path: &std::path::Path, patterns_path: Option<&std::path::Path>, services_path: Option<&std::path::Path>) -> Option<std::sync::Arc<Prepared>> {
+    orbital_core::read_set::begin();
+    orbital_core::read_set::note(path);
+    let prepared = (|| {
+        let extra_patterns = load_extra_patterns(path, patterns_path);
+        let service_registry = load_services_registry(services_path).ok()?;
+        let options = orbital_compiler::CompilerOptions::from_env();
+        let (content, schema, source_map) = parsed(path, &[]).ok()?;
+        let language = match detect_language(&content) {
+            Some(lang) if lang != "en" => orbital_compiler::SchemaLanguage::NonLatin(lang),
+            _ => orbital_compiler::SchemaLanguage::English,
+        };
+        let locator = source_map.as_ref().map(LoloLocator);
+        let parts = prepare_parsed(
+            ValidationInput {
+                schema,
+                resources_beside: Some(path),
+                locator: locator.as_ref().map(|l| l as &dyn SourceLocator),
+                language,
+                path,
+                extra_patterns,
+                service_registry,
+                program_findings: &[],
+            },
+            &options,
+        )
+        .ok()?;
+        Some((content, source_map, parts))
+    })();
+    let reads = orbital_core::read_set::end();
+    prepared.map(|(content, source_map, parts)| std::sync::Arc::new(Prepared { content, source_map, parts, reads }))
+}
+
+/// [`findings_report`] from a prepared program: the lint's findings placed in it, as the full report places them.
+fn prepared_report(prepared: &Prepared, program_findings: &[ProgramFinding]) -> Report {
+    let locator = prepared.source_map.as_ref().map(LoloLocator);
+    let mut report = report_with_findings(&prepared.parts, program_findings, locator.as_ref().map(|l| l as &dyn SourceLocator));
+    let mut warnings = source_findings(&prepared.content);
+    warnings.append(&mut report.warnings);
+    report.warnings = warnings;
+    report
+}
+
+/// `program/validate { report, prepare: true }`: the report of the program at `path` without lint findings, while the
+/// work up to them is held for the next report of the program (the one carrying the lint's findings), so a caller
+/// runs it beside its lint. That report takes it when every file it read is unchanged, and waits for it while it runs.
+pub(crate) fn prepared_validation_report(
+    path: &std::path::Path,
+    patterns_path: Option<&std::path::Path>,
+    services_path: Option<&std::path::Path>,
+    deny_warnings: bool,
+) -> anyhow::Result<ValidationJsonOutput> {
+    if language_data_finding().is_some() || orbital_compiler::phases::validation::report::discovery_refusal(&orbital_compiler::CompilerOptions::from_env()).is_some() {
+        return validation_report(path, patterns_path, services_path, deny_warnings, &[]);
+    }
+    let cell = PreparedCell::default();
+    PREPARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(prepared_key(path, patterns_path, services_path), std::sync::Arc::clone(&cell));
+    match cell.get_or_init(|| prepare(path, patterns_path, services_path)) {
+        Some(prepared) => Ok(json_output(prepared_report(prepared, &[]), deny_warnings)),
+        None => validation_report(path, patterns_path, services_path, deny_warnings, &[]),
+    }
+}
+
 /// The report for the file at `path`: discovery, read, parse, then the compiler pipeline. Never bails on a finding;
-/// a failure that stops validation is the report's one error.
+/// a failure that stops validation is the report's one error. A report a `prepare` holds for the program is taken
+/// (waited for while it runs) when every file it read is unchanged.
 pub(crate) fn findings_report(
     path: &std::path::Path,
     patterns_path: Option<&std::path::Path>,
@@ -174,6 +262,10 @@ pub(crate) fn findings_report(
     let options = orbital_compiler::CompilerOptions::from_env();
     if let Some(refused) = orbital_compiler::phases::validation::report::discovery_refusal(&options) {
         return Ok(Report::refused(refused));
+    }
+    let held = PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&prepared_key(path, patterns_path, services_path));
+    if let Some(prepared) = held.and_then(|cell| cell.get_or_init(|| None).clone()).filter(|prepared| prepared.reads.is_current()) {
+        return Ok(prepared_report(&prepared, program_findings));
     }
     let (content, schema, source_map) = match parsed(path, program_findings) {
         Ok(parsed) => parsed,
