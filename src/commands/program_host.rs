@@ -1,4 +1,4 @@
-//! The native host of the language trio's server effects (`program/read|print|validate`, `behavior/catalog|describe|
+//! Th native host of the language trio's server effects (`program/read|print|validate`, `behavior/catalog|describe|
 //! source|resolve`): the kernel's `SubstrateHandler` answered by `orb`'s own functions, in process. Its JS twin is
 //! `runProgramEffect` in `@almadar/runtime` (`host/program`), which runs these same functions through the `orb`
 //! commands (`emit orb`, `emit lolo`, `stamp` + `validate --json --deny-warnings`, `behaviors catalog|describe|source
@@ -367,6 +367,7 @@ pub(crate) fn resolve_vectors(
 
 /// The resolved program at `path` and each `uses lazy` behavior split off it, as `{ program, lazy: [{ orbital, program }] }`,
 /// keys in declaration order; nothing is written, so a program with lazy behaviors or locales is not refused.
+#[cfg(test)]
 pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Value> {
     resolved_value_with(path, placements, false, false)
 }
@@ -1011,12 +1012,6 @@ fn generate_answer(report: &orbital_compiler::mixed::CompileReport, web_client: 
     })
 }
 
-/// The program at `path`, parsed and resolved the way a cascade runs it.
-fn resolve_program(path: &Path) -> anyhow::Result<orbital_core::OrbitalSchema> {
-    let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path.display(), e))?;
-    resolve_parsed(parsed_text(&text, path)?, path)
-}
-
 fn resolve_parsed(schema: orbital_core::OrbitalSchema, path: &Path) -> anyhow::Result<orbital_core::OrbitalSchema> {
     use orbital_compiler::{phases::lazy::resolve_program_with_path, CompilerOptions};
     let (resolved, _lazy) = resolve_program_with_path(schema, &CompilerOptions::from_env(), Some(path))
@@ -1026,6 +1021,7 @@ fn resolve_parsed(schema: orbital_core::OrbitalSchema, path: &Path) -> anyhow::R
 
 /// The program at `path` resolved with each step's `config` knob values written over its trait's defaults, as
 /// [`run_cascade`] runs it.
+#[cfg(test)]
 fn resolve_with_step_config(path: &Path, steps: &[serde_json::Value]) -> anyhow::Result<orbital_core::OrbitalSchema> {
     resolve_with_step_config_at(path, path, steps)
 }
@@ -1101,10 +1097,9 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
                 orbital_core::RuntimeEnvironment::Server,
                 std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
                 orbital_core::KernelConfig { clock: Some(clock.dispatch_clock()), test_hosts: true, ..Default::default() },
-            )
-            .shared();
+            );
             replay_kernel.register_schema(resolved).map_err(|e| anyhow::anyhow!("Failed to register {}: {e}", path.display()))?;
-            &*replay_kernel
+            &replay_kernel
         }
     };
     let credentials = StepCredentials::new();

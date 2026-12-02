@@ -1176,7 +1176,7 @@ orbital ListenerOrbital {
       INIT -> booting
         (os/tcp-listen "127.0.0.1" 0 { key: "listener" emit: { success: LISTENING failure: LISTEN_FAILED onMessage: ACCEPTED } })
       LISTENING -> listening
-        (emit BOUND { port: @payload.port })
+        (emit BOUND { port: @payload.value.port })
       LISTEN_FAILED -> booting
     }
 
@@ -1191,9 +1191,9 @@ orbital ListenerOrbital {
     }
 
     emits {
-      LISTENING { sock : number address : string port : number key : string }
+      LISTENING { value : { sock : number  address : string  port : number }!  key : string }
       LISTEN_FAILED { error : string kind : string }
-      ACCEPTED { sock : number peer : string }
+      ACCEPTED { value : { sock : number!  peer : string! }!  key : string }
       BOUND -> external { port : number! }
     }
   }

@@ -157,12 +157,9 @@ fn malformed_persist_effect_reports_invalid_via_json() {
         .as_array()
         .expect("errors array present on invalid schema");
     assert!(
-        errors.iter().any(|e| e["code"] == "COMPILATION_ERROR"
-            && e["message"]
-                .as_str()
-                .map(|m| m.starts_with("Compilation error:"))
-                .unwrap_or(false)),
-        "expected a COMPILATION_ERROR row, got: {errors:#?}"
+        errors.iter().any(|e| e["code"] == "ORB_LOAD_EFFECT_UNPARSEABLE"
+            && e["path"] == "Note.NoteFeed.transitions[3].effects[0]"),
+        "expected the load check to name the unreadable persist, got: {errors:#?}"
     );
 }
 
