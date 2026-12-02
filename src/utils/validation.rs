@@ -125,6 +125,39 @@ fn language_data_finding() -> Option<Finding> {
     Some(from_json_error(super::detect::language_data_json_error(&error)))
 }
 
+type Parsed = (String, orbital_core::schema::OrbitalSchema, Option<orbital_lolo::LoloSourceMap>);
+
+/// The file at `path` read and parsed, or the report that refuses it (with the lint's `program_findings` beside a parse error).
+fn parsed(path: &std::path::Path, program_findings: &[ProgramFinding]) -> Result<Parsed, Report> {
+    let content = std::fs::read_to_string(path).map_err(|e| {
+        Report::refused(Finding {
+            code: "FILE_READ_ERROR".to_string(),
+            message: format!("Failed to read schema file: {e}"),
+            ..Finding::default()
+        })
+    })?;
+    match super::parse_schema_auto_typed_with_map(&content, &path.display().to_string()) {
+        Ok((schema, source_map)) => Ok((content, schema, source_map)),
+        Err(e) => {
+            let mut report = Report {
+                errors: typed_parse_error_to_json(&e, Some(&content)).into_iter().map(from_json_error).collect(),
+                ..Report::default()
+            };
+            for pf in program_findings {
+                let mut f = Finding::new(pf.code.clone(), pf.path.clone(), pf.message.clone(), Some(pf.suggestion.clone()).filter(|s| !s.is_empty()));
+                f.valid_values = pf.valid_values.clone();
+                f.entity = pf.entity.clone();
+                f.field = pf.field.clone();
+                match pf.severity {
+                    FindingSeverity::Error => report.errors.push(f),
+                    FindingSeverity::Warning => report.warnings.push(f),
+                }
+            }
+            Err(report)
+        }
+    }
+}
+
 /// The report for the file at `path`: discovery, read, parse, then the compiler pipeline. Never bails on a finding;
 /// a failure that stops validation is the report's one error.
 pub(crate) fn findings_report(
@@ -142,35 +175,9 @@ pub(crate) fn findings_report(
     if let Some(refused) = orbital_compiler::phases::validation::report::discovery_refusal(&options) {
         return Ok(Report::refused(refused));
     }
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) => {
-            return Ok(Report::refused(Finding {
-                code: "FILE_READ_ERROR".to_string(),
-                message: format!("Failed to read schema file: {e}"),
-                ..Finding::default()
-            }))
-        }
-    };
-    let (schema, source_map) = match super::parse_schema_auto_typed_with_map(&content, &path.display().to_string()) {
+    let (content, schema, source_map) = match parsed(path, program_findings) {
         Ok(parsed) => parsed,
-        Err(e) => {
-            let mut report = Report {
-                errors: typed_parse_error_to_json(&e, Some(&content)).into_iter().map(from_json_error).collect(),
-                ..Report::default()
-            };
-            for pf in program_findings {
-                let mut f = Finding::new(pf.code.clone(), pf.path.clone(), pf.message.clone(), Some(pf.suggestion.clone()).filter(|s| !s.is_empty()));
-                f.valid_values = pf.valid_values.clone();
-                f.entity = pf.entity.clone();
-                f.field = pf.field.clone();
-                match pf.severity {
-                    FindingSeverity::Error => report.errors.push(f),
-                    FindingSeverity::Warning => report.warnings.push(f),
-                }
-            }
-            return Ok(report);
-        }
+        Err(refused) => return Ok(refused),
     };
     let language = match detect_language(&content) {
         Some(lang) if lang != "en" => orbital_compiler::SchemaLanguage::NonLatin(lang),
@@ -196,18 +203,23 @@ pub(crate) fn findings_report(
     Ok(report)
 }
 
-/// `orb validate --json`'s report as a value: what the CLI prints and `orb mcp` returns.
-pub(crate) fn validation_report(
-    path: &std::path::Path,
-    patterns_path: Option<&std::path::Path>,
-    services_path: Option<&std::path::Path>,
-    deny_warnings: bool,
-    program_findings: &[ProgramFinding],
-) -> anyhow::Result<ValidationJsonOutput> {
-    let report = findings_report(path, patterns_path, services_path, program_findings)?;
+/// The report of the program's `ORB_I18N_*` catalog findings alone, as the full report carries them: the file is read and
+/// lowered, then checked against its own catalogs with no inline, lint or validator (a locale-only change's check).
+pub(crate) fn catalog_validation_report(path: &std::path::Path, deny_warnings: bool) -> anyhow::Result<ValidationJsonOutput> {
+    let report = match language_data_finding() {
+        Some(refused) => Report::refused(refused),
+        None => match parsed(path, &[]) {
+            Ok((_, schema, _)) => orbital_compiler::phases::validation::report::catalog_report(&schema, path),
+            Err(refused) => refused,
+        },
+    };
+    Ok(json_output(report, deny_warnings))
+}
+
+fn json_output(report: Report, deny_warnings: bool) -> ValidationJsonOutput {
     let errors: Vec<ValidationJsonError> = report.errors.into_iter().map(json_error).collect();
     let warnings: Vec<ValidationJsonWarning> = report.warnings.into_iter().map(json_warning).collect();
-    Ok(ValidationJsonOutput {
+    ValidationJsonOutput {
         success: true,
         valid: passes(errors.len(), warnings.len(), deny_warnings),
         errors: (!errors.is_empty()).then_some(errors),
@@ -218,7 +230,18 @@ pub(crate) fn validation_report(
             traits: s.traits,
             pages: s.pages,
         }),
-    })
+    }
+}
+
+/// `orb validate --json`'s report as a value: what the CLI prints and `orb mcp` returns.
+pub(crate) fn validation_report(
+    path: &std::path::Path,
+    patterns_path: Option<&std::path::Path>,
+    services_path: Option<&std::path::Path>,
+    deny_warnings: bool,
+    program_findings: &[ProgramFinding],
+) -> anyhow::Result<ValidationJsonOutput> {
+    Ok(json_output(findings_report(path, patterns_path, services_path, program_findings)?, deny_warnings))
 }
 
 #[cfg(test)]
@@ -275,6 +298,60 @@ mod tests {
         let report = validation_report(&path, None, None, false, &[]).expect("report");
         assert!(report.errors.expect("errors").iter().all(|e| e.code != "LINT_PASSED"));
         assert!(report.warnings.is_none());
+    }
+
+    fn translated_program(name: &str, transition_to: &str, ar: Option<&str>) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("orb-validation-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(dir.join("locales/en")).unwrap();
+        std::fs::create_dir_all(dir.join("locales/ar")).unwrap();
+        let program = serde_json::json!({"name":"probe","version":"1.0.0","description":"probe","locales":["en","ar"],"orbitals":[{"name":"Probe",
+            "entity":{"name":"Item","persistence":"runtime","fields":[{"name":"id","type":"string","required":true}]},
+            "traits":[{"name":"Counter","linkedEntity":"Item","stateMachine":{
+              "states":[{"name":"idle","isInitial":true}],"events":[{"key":"GO"}],
+              "transitions":[{"from":"idle","to":transition_to,"event":"GO","effects":[["render-ui","main",{"type":"alert","title":["i18n/t","probe:hello"]}]]}]}}]}]});
+        let path = dir.join("program.orb");
+        std::fs::write(&path, program.to_string()).unwrap();
+        std::fs::write(dir.join("locales/en/probe.json"), r#"{"hello":"Hi"}"#).unwrap();
+        std::fs::write(dir.join("locales/ar/probe.json"), ar.unwrap_or("{}")).unwrap();
+        path
+    }
+
+    fn codes(errors: Option<Vec<ValidationJsonError>>) -> Vec<String> {
+        errors.unwrap_or_default().into_iter().map(|e| e.code).collect()
+    }
+
+    #[test]
+    fn the_catalog_report_answers_the_catalog_findings_the_full_report_carries() {
+        let path = translated_program("catalog-untranslated", "idle", None);
+        let catalogs = catalog_validation_report(&path, false).expect("catalog report");
+        assert_eq!(codes(catalogs.errors), vec!["ORB_I18N_KEY_UNTRANSLATED".to_string()]);
+        assert!(!catalogs.valid);
+        let full = codes(validation_report(&path, None, None, false, &[]).expect("report").errors);
+        assert!(full.contains(&"ORB_I18N_KEY_UNTRANSLATED".to_string()), "{full:?}");
+    }
+
+    #[test]
+    fn control_a_translated_program_has_a_clean_catalog_report() {
+        let path = translated_program("catalog-translated", "idle", Some(r#"{"hello":"أهلا"}"#));
+        let catalogs = catalog_validation_report(&path, true).expect("catalog report");
+        assert!(catalogs.errors.is_none() && catalogs.warnings.is_none(), "{:?}", catalogs.errors);
+        assert!(catalogs.valid);
+    }
+
+    #[test]
+    fn edge_the_catalog_report_runs_no_validator() {
+        let path = translated_program("catalog-broken-machine", "nowhere", Some(r#"{"hello":"أهلا"}"#));
+        assert!(catalog_validation_report(&path, true).expect("catalog report").valid);
+        assert!(!validation_report(&path, None, None, true, &[]).expect("report").valid, "the full report sees the unknown state");
+    }
+
+    #[test]
+    fn edge_the_catalog_report_still_refuses_a_program_that_does_not_parse() {
+        let path = std::env::temp_dir().join(format!("orb-validation-{}-catalog-unparseable.lolo", std::process::id()));
+        std::fs::write(&path, "app probe [ this does not parse").unwrap();
+        let report = catalog_validation_report(&path, false).expect("catalog report");
+        assert!(!report.valid);
+        assert!(report.errors.expect("errors")[0].position().is_some());
     }
 
     #[test]

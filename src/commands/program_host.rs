@@ -439,20 +439,11 @@ pub(crate) fn resolved_program(path: &Path) -> anyhow::Result<(orbital_core::Orb
 /// The program at `path` as it reads before resolution, and every trait and orbital reference its resolution resolves,
 /// each naming the upstream declaration it resolved to inside its imported file's orbitals, held once per file
 /// (`program/read { references: true }`).
-fn referenced_program(path: &Path) -> anyhow::Result<(Value, orbital_compiler::phases::inline::ReferenceAnswer)> {
-    let mut options = orbital_compiler::CompilerOptions::from_env();
-    let session = orbital_compiler::phases::inline::InlineSession::default();
-    session.collect_references();
-    options.inline.session = Some(session.clone());
-    let mut schema = parsed(path)?;
+fn referenced_program(path: &Path) -> anyhow::Result<(Value, Option<super::dev::ResolvedReferences>)> {
+    let schema = parsed(path)?;
     let unresolved = orbital_core::value_serialize::to_canonical_value(&schema).map_err(|e| anyhow::anyhow!("Failed to serialize {}: {}", path.display(), e))?;
-    let failed = |e: orbital_compiler::CompilerError| anyhow::anyhow!("Failed to resolve {}: {}", path.display(), e);
-    orbital_compiler::phases::lazy::split_lazy_and_resolve(&mut schema, &options, Some(path)).map_err(failed)?;
-    session.take_references();
-    orbital_compiler::resolve_schema_with_path(schema, &options, Some(path)).map_err(failed)?;
-    let root = path.parent().ok_or_else(|| anyhow::anyhow!("{} has no directory", path.display()))?;
-    let root = std::fs::canonicalize(root).map_err(|e| anyhow::anyhow!("Failed to read {}: {}", root.display(), e))?;
-    Ok((unresolved, session.take_reference_answer(&root)))
+    let entry = super::dev::resolved_file_with_references(path).map_err(|e| anyhow::anyhow!("Failed to resolve {}: {e}", path.display()))?;
+    Ok((unresolved, entry.references().cloned()))
 }
 
 /// What reading the program at `path` as resolved answers (`program/read { resolve }`).
@@ -525,7 +516,7 @@ fn from_json(value: serde_json::Value) -> Result<Value, SubstrateFailure> {
 
 /// The `program/read` modes `options` turns on, in the order they are documented.
 fn read_modes(options: Option<&Value>) -> Vec<&'static str> {
-    ["stamp", "inspect", "embeds", "resolve", "references", "findings"].into_iter().filter(|mode| option_flag(options, mode) == Some(true)).collect()
+    ["stamp", "inspect", "loaded", "embeds", "resolve", "references", "findings"].into_iter().filter(|mode| option_flag(options, mode) == Some(true)).collect()
 }
 
 /// A boolean option of an op's options argument; absent or not a boolean is `None`.
@@ -1151,6 +1142,8 @@ impl ProgramHost {
     /// `program/validate { report: true, path, final?, denyWarnings?, findings? }`: the report `orb validate --json` prints
     /// for the file at the absolute `path` (lowering, types, every validator finding with its source position); each of
     /// `findings` (a std lint's) joins the errors or warnings by its severity, positioned the same way.
+    /// With `catalogs: true` (and no `final`, `patterns`, `services` or `findings`) the report holds the program's
+    /// `ORB_I18N_*` catalog findings alone, as the full report carries them: the check for a change to catalogs only.
     fn validation_report(options: &serde_json::Value) -> Result<Value, SubstrateFailure> {
         let op = "program/validate";
         let path = options
@@ -1165,9 +1158,16 @@ impl ProgramHost {
             Some(_) => Err(failure(format!("{op}: `{key}` must be a boolean"))),
         };
         for key in options.as_object().into_iter().flat_map(|o| o.keys()) {
-            if !["report", "path", "final", "denyWarnings", "patterns", "services", "findings"].contains(&key.as_str()) {
+            if !["report", "path", "final", "denyWarnings", "patterns", "services", "findings", "catalogs"].contains(&key.as_str()) {
                 return Err(failure(format!("{op}: unsupported option \"{key}\" with `report`")));
             }
+        }
+        if flag("catalogs")? {
+            if let Some(other) = ["final", "patterns", "services", "findings"].into_iter().find(|key| !matches!(options.get(*key), None | Some(serde_json::Value::Null))) {
+                return Err(failure(format!("{op}: `catalogs` answers the catalog findings alone and takes no `{other}`")));
+            }
+            let report = crate::utils::validation::catalog_validation_report(path, flag("denyWarnings")?).map_err(|e| failure(format!("{op}: {e}")))?;
+            return serialized(&report);
         }
         let file = |key: &str| match options.get(key) {
             None | Some(serde_json::Value::Null) => Ok(None),
@@ -1273,8 +1273,10 @@ impl ProgramHost {
         let path = options.absolute("path", "references")?;
         let (program, answer) = referenced_program(&path)
             .map_err(|e| failure(format!("program/read: {e}")))?;
-        let files = orbital_core::value_serialize::to_value(&answer.files).map_err(|e| failure(e.to_string()))?;
-        let references = orbital_core::value_serialize::to_value(&answer.references).map_err(|e| failure(e.to_string()))?;
+        let (files, references) = match answer {
+            Some(answer) => (answer.files, answer.references),
+            None => (Value::object(orbital_core::ValueMap::default()), Value::array(Vec::new())),
+        };
         Ok(Value::object(orbital_core::ValueMap::from_iter([
             ("program".into(), program),
             ("files".into(), files),
@@ -2189,13 +2191,16 @@ impl ProgramHost {
         match op {
             "program/read" => match args.first() {
                 Some(Value::String(_)) if read_modes(args.get(1)).len() > 1 => Err(failure(format!(
-                    "program/read: unsupported option \"{}\" with `{}`: one of inspect, embeds, resolve, stamp, references, findings per call",
+                    "program/read: unsupported option \"{}\" with `{}`: one of inspect, loaded, embeds, resolve, stamp, references, findings per call",
                     read_modes(args.get(1))[1],
                     read_modes(args.get(1))[0]
                 ))),
                 Some(Value::String(text)) if option_flag(args.get(1), "inspect") == Some(true) => {
                     let options = to_json(&args[1]);
                     super::program_inspect::inspect(text, &options).and_then(from_json)
+                }
+                Some(Value::String(text)) if option_flag(args.get(1), "loaded") == Some(true) => {
+                    super::program_inspect::loaded(text, &to_json(&args[1])).and_then(from_json)
                 }
                 Some(Value::String(text)) if option_flag(args.get(1), "embeds") == Some(true) => {
                     let embeds = orbital_lolo::embeds::inline_embeds(text)
@@ -3008,6 +3013,44 @@ orbital O {
     }
 
     #[test]
+    fn read_with_references_after_a_resolve_answers_from_that_resolution() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("atom.orb"), REFERENCED_ATOM).unwrap();
+        let file = dir.path().join("consumer.orb");
+        std::fs::write(&file, REFERENCED_CONSUMER).unwrap();
+        let resolve = from_json(serde_json::json!({ "resolve": true, "text": false, "path": file.display().to_string() })).unwrap();
+        ProgramHost.run("program/read", &[Value::String(String::new().into()), resolve]).expect("resolves");
+        let held = super::super::dev::resolved_file(&file).expect("held");
+        let options = from_json(serde_json::json!({ "references": true, "path": file.display().to_string() })).unwrap();
+        let answer = json(&ProgramHost.run("program/read", &[Value::String(String::new().into()), options]).expect("answers"));
+        let serving = orbital_core::runtime::memory_release::serving();
+        assert_eq!(held.references().is_some(), !serving, "a server holds no references; any other process holds them with the resolution");
+        assert_eq!(std::sync::Arc::ptr_eq(&held, &super::super::dev::resolved_file(&file).expect("held")), !serving, "no second resolution unless serving");
+        assert_eq!(answer["references"].as_array().expect("a list").len(), 2, "{answer}");
+        std::fs::write(dir.path().join("atom.orb"), REFERENCED_ATOM.replace("Widget", "Gadget")).unwrap();
+        let options = from_json(serde_json::json!({ "references": true, "path": file.display().to_string() })).unwrap();
+        let changed = ProgramHost.run("program/read", &[Value::String(String::new().into()), options]).map(|v| json(&v));
+        assert!(changed.is_err(), "control: an import that changed is resolved again, and its trait is gone: {changed:?}");
+    }
+
+    #[test]
+    fn read_with_references_answers_none_of_the_references_a_lazy_behavior_resolves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("atom.orb"), REFERENCED_ATOM).unwrap();
+        std::fs::write(dir.path().join("page.orb"), REFERENCED_CONSUMER.replace("\"consumer\"", "\"page\"")).unwrap();
+        let site = r#"{ "name": "site", "version": "1.0.0", "orbitals": [ { "name": "Home",
+          "uses": [ { "from": "./page.orb", "as": "Late", "lazy": true } ],
+          "entity": { "name": "HomeState", "persistence": "runtime", "fields": [ { "name": "id", "type": "string", "required": true } ] },
+          "traits": [], "pages": [] } ] }"#;
+        let file = dir.path().join("site.orb");
+        std::fs::write(&file, site).unwrap();
+        let options = from_json(serde_json::json!({ "references": true, "path": file.display().to_string() })).unwrap();
+        let answer = json(&ProgramHost.run("program/read", &[Value::String(String::new().into()), options]).expect("answers"));
+        let references = answer["references"].as_array().expect("a list");
+        assert!(references.iter().all(|r| r["alias"] != "Up"), "the lazy page's own reference is not the site's: {answer}");
+    }
+
+    #[test]
     fn control_read_with_references_refuses_a_relative_path_an_unknown_option_and_a_second_mode() {
         let read = |options: serde_json::Value| {
             ProgramHost
@@ -3017,7 +3060,7 @@ orbital O {
         };
         assert!(read(serde_json::json!({ "references": true, "path": "note.orb" })).contains("absolute `path`"));
         assert!(read(serde_json::json!({ "references": true, "path": "/x/note.orb", "bogus": true })).contains("unsupported option \"bogus\""));
-        assert!(read(serde_json::json!({ "references": true, "stamp": true, "path": "/x/note.orb" })).contains("one of inspect, embeds, resolve, stamp, references, findings per call"));
+        assert!(read(serde_json::json!({ "references": true, "stamp": true, "path": "/x/note.orb" })).contains("one of inspect, loaded, embeds, resolve, stamp, references, findings per call"));
         assert!(read(serde_json::json!({ "references": true, "path": "/nowhere/note.orb" })).contains("Failed to read"));
     }
 
@@ -3390,6 +3433,33 @@ orbital O {
         let path = dir.path().join("x.lolo").display().to_string();
         let unknown = from_json(serde_json::json!({ "report": true, "path": path, "prior": {} })).unwrap();
         assert!(ProgramHost.run("program/validate", &[Value::Null, unknown]).unwrap_err().message.contains("unsupported option"));
+    }
+
+    #[test]
+    fn validate_with_catalogs_answers_the_catalog_findings_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("locales/en")).unwrap();
+        let file = dir.path().join("probe.orb");
+        std::fs::write(
+            &file,
+            serde_json::json!({ "name": "probe", "version": "1.0.0", "locales": ["en"], "orbitals": [{ "name": "Probe",
+                "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string", "required": true }] },
+                "traits": [{ "name": "Counter", "linkedEntity": "Item", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "GO" }],
+                  "transitions": [{ "from": "idle", "to": "nowhere", "event": "GO", "effects": [["render-ui", "main", { "type": "alert", "title": ["i18n/t", "probe:hello"] }]] }] } }] }] })
+            .to_string(),
+        )
+        .unwrap();
+        let path = file.display().to_string();
+        let codes = |options: serde_json::Value| {
+            let report = json(&ProgramHost.run("program/validate", &[Value::Null, from_json(options).unwrap()]).expect("reports"));
+            report["errors"].as_array().into_iter().flatten().map(|e| e["code"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(codes(serde_json::json!({ "report": true, "path": path, "catalogs": true })), vec!["ORB_I18N_KEY_MISSING".to_string()]);
+        std::fs::write(dir.path().join("locales/en/probe.json"), r#"{"hello":"Hi"}"#).unwrap();
+        assert!(codes(serde_json::json!({ "report": true, "path": path, "catalogs": true })).is_empty(), "control: the catalog holds the key");
+        assert!(!codes(serde_json::json!({ "report": true, "path": path, "catalogs": false })).is_empty(), "control: the full report sees the unknown state");
+        let mixed = from_json(serde_json::json!({ "report": true, "path": path, "catalogs": true, "findings": [] })).unwrap();
+        assert!(ProgramHost.run("program/validate", &[Value::Null, mixed]).unwrap_err().message.contains("takes no `findings`"));
     }
 
     fn print_with(options: serde_json::Value) -> Result<Value, SubstrateFailure> {
