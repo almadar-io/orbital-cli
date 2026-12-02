@@ -147,7 +147,13 @@ pub(crate) fn inspect(source: &str, options: &Value) -> Result<Value, SubstrateF
     let root_document = documents
         .get(Path::new(path))
         .ok_or_else(|| failure("program/read inspect: original document is unavailable"))?;
-    let composition = composition_bindings(&program, &authored_program, &origins, root_document)?;
+    let composition = composition_bindings(
+        &program,
+        &authored_program,
+        &origins,
+        root_document,
+        &documents,
+    )?;
     let mut anchors = Vec::new();
     collect_anchors(
         &program,
@@ -176,7 +182,7 @@ pub(crate) fn inspect(source: &str, options: &Value) -> Result<Value, SubstrateF
     sort_anchors(&mut anchors);
     if anchors_only {
         return Ok(
-            json!({"program": program, "sourceMap": anchors, "lazy": lazy_maps,
+            json!({"program": program, "sourceMap": anchors, "composition": composition, "lazy": lazy_maps,
             "path": path, "version": options.get("version"), "columnEncoding": "unicode-scalar", "lengthEncoding": "utf-8-bytes", "lineBase": 1, "columnBase": 1}),
         );
     }
@@ -237,15 +243,39 @@ fn composition_bindings(
     authored: &OrbitalSchema,
     origins: &orbital_compiler::loader::SourceTraitOrigins,
     root_document: &Document,
+    documents: &BTreeMap<PathBuf, Document>,
 ) -> Result<Vec<Value>, SubstrateFailure> {
     let root_source =
         std::fs::canonicalize(&root_document.path).unwrap_or_else(|_| root_document.path.clone());
     let mut bindings = Vec::new();
+    let mut composed = Vec::new();
     for orbital in &program.orbitals {
         for tr in &orbital.traits {
             let Some(id) = tr.trait_decl_id() else {
                 continue;
             };
+            if let Some((file, declaration)) = origins
+                .get(&(root_source.clone(), id.to_string()))
+                .and_then(|o| o.composed_at.as_ref())
+                .filter(|(file, _)| file != &root_source)
+            {
+                if let Some(doc) = documents.get(file) {
+                    for (oi, source_orbital) in doc.schema.orbitals.iter().enumerate() {
+                        for (ti, source_trait) in source_orbital.traits.iter().enumerate() {
+                            if source_trait.trait_decl_id() != Some(declaration.as_str()) {
+                                continue;
+                            }
+                            let pointer = format!("orbitals[{oi}].traits[{ti}]");
+                            let source_location = doc
+                                .map
+                                .lookup_detailed(&pointer)
+                                .and_then(|(span, exact)| source_location(doc, span, exact));
+                            composed.push(json!({"source": source_location, "traitId": id, "kind": "trait-reference", "authoredPointer": pointer,
+                                "traitOverrideKey": null, "binding": source_trait}));
+                        }
+                    }
+                }
+            }
             if let Some((oi, key)) = origins
                 .get(&(root_source.clone(), id.to_string()))
                 .and_then(|o| o.root_callsite.as_ref())
@@ -275,6 +305,7 @@ fn composition_bindings(
             }
         }
     }
+    bindings.extend(composed);
     Ok(bindings)
 }
 
@@ -695,6 +726,7 @@ orbital Imported = A.orbitals.Mechanism {}
         for key in [
             "program",
             "sourceMap",
+            "composition",
             "lazy",
             "path",
             "version",
@@ -716,6 +748,7 @@ orbital Imported = A.orbitals.Mechanism {}
             [
                 "columnBase",
                 "columnEncoding",
+                "composition",
                 "lazy",
                 "lengthEncoding",
                 "lineBase",
@@ -774,6 +807,99 @@ orbital Imported = A.orbitals.Mechanism {}
                 .unwrap_err()
                 .message
                 .contains("unsupported option \"version\"")
+        );
+    }
+
+    #[test]
+    fn a_trait_composed_in_a_nested_file_names_the_line_that_composes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("atom.lolo"), ATOM).unwrap();
+        let planner_source = r#"app planner-inspection [version: "1.0.0"]
+uses A from "./atom"
+orbital Planner {
+  entity Item [runtime] {
+    id : string!
+    text : string = ""
+  }
+  trait Reading = A.traits.Cycle -> Item {}
+  trait Board -> Item {
+    initial: idle
+    state idle {
+      INIT -> idle
+        (render-ui main { type: "stack", children: [
+          @(A.traits.Cycle -> Item {})
+        ] })
+    }
+  }
+}
+"#;
+        let planner = dir.path().join("nested-board.lolo");
+        std::fs::write(&planner, planner_source).unwrap();
+        let planner = std::fs::canonicalize(planner).unwrap();
+        let source = r#"app nested-composition-consumer [version: "1.0.0"]
+uses P from "./nested-board"
+orbital Host = P.orbitals.Planner {}
+"#;
+        let reply = inspect(source, &json!({"path":dir.path().join("consumer.lolo")})).unwrap();
+        let line_of = |needle: &str| {
+            planner_source
+                .lines()
+                .position(|l| l.contains(needle))
+                .unwrap()
+                + 1
+        };
+        let traits = reply["program"]["orbitals"][0]["traits"]
+            .as_array()
+            .unwrap();
+        let composed = |name: &str| {
+            let id = &traits
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is not among {traits:?}"))["id"];
+            reply["composition"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| &c["traitId"] == id && c["kind"] == "trait-reference")
+                .cloned()
+                .collect::<Vec<Value>>()
+        };
+        let reading = composed("HostReading");
+        assert_eq!(reading.len(), 1, "{reading:?}");
+        assert_eq!(
+            reading[0]["source"]["path"],
+            planner.to_string_lossy().as_ref()
+        );
+        assert_eq!(reading[0]["source"]["line"], line_of("trait Reading"));
+        let inline_name = traits
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .find(|n| n.contains("Inline"))
+            .unwrap()
+            .to_string();
+        let inline = composed(&inline_name);
+        assert_eq!(inline.len(), 1, "{inline:?}");
+        assert_eq!(
+            inline[0]["source"]["path"],
+            planner.to_string_lossy().as_ref()
+        );
+        assert_eq!(inline[0]["source"]["line"], line_of("@(A.traits.Cycle"));
+        assert!(
+            composed("HostBoard").is_empty(),
+            "a trait written in place composes nothing"
+        );
+        let arm = reply["sourceMap"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| {
+                a["traitId"] == traits.iter().find(|t| t["name"] == "HostReading").unwrap()["id"]
+                    && a["pointer"].as_str().unwrap().ends_with("transitions[0]")
+            })
+            .unwrap();
+        assert!(
+            arm["path"].as_str().unwrap().ends_with("atom.lolo"),
+            "transitions stay where they are written"
         );
     }
 
