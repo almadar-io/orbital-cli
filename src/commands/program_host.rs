@@ -427,7 +427,7 @@ pub(crate) fn owners_fact_of(schema: orbital_core::OrbitalSchema) -> Result<Valu
     let kernel = RuntimeKernel::new(
         orbital_core::RuntimeEnvironment::Server,
         std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
-        orbital_core::KernelConfig::default(),
+        orbital_core::KernelConfig { load_check: orbital_core::runtime::config::LoadCheck::Off, ..orbital_core::KernelConfig::default() },
     );
     kernel.register_schema(schema)?;
     Ok(kernel.owners_fact())
@@ -1101,9 +1101,10 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
                 orbital_core::RuntimeEnvironment::Server,
                 std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
                 orbital_core::KernelConfig { clock: Some(clock.dispatch_clock()), test_hosts: true, ..Default::default() },
-            );
+            )
+            .shared();
             replay_kernel.register_schema(resolved).map_err(|e| anyhow::anyhow!("Failed to register {}: {e}", path.display()))?;
-            &replay_kernel
+            &*replay_kernel
         }
     };
     let credentials = StepCredentials::new();
@@ -2489,6 +2490,21 @@ orbital O {
         assert!(plain.get("loadCheck").is_none(), "control: no option, no findings: {plain}");
         let refused = read(serde_json::json!({ "resolve": true, "loadCheck": true, "path": file.display().to_string() })).unwrap_err();
         assert!(refused.message.contains("`loadCheck` answers with `text: false`"), "{}", refused.message);
+    }
+
+    #[test]
+    fn read_with_resolve_and_owners_answers_the_owners_fact_of_a_program_with_a_load_finding() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("flawed.lolo");
+        std::fs::write(&file, OWNERS.replacen("id : string!\n  }", "id : string!\n    seenAt : instant! = 0\n  }", 1)).unwrap();
+        let read = |options: serde_json::Value| ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(options).unwrap()]);
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "owners": true, "loadCheck": true, "path": file.display().to_string() })).expect("resolves"));
+        let schema = super::super::dev::resolved_file(&file).expect("resolves").schema().clone();
+        assert!(!orbital_core::runtime::kernel::load_check::check(&schema).is_empty(), "the program has a load finding");
+        assert!(answer["loadCheck"][0]["findings"].as_array().is_some_and(|f| !f.is_empty()), "{answer}");
+        assert_eq!(answer["owners"], json(&owners_fact_of(schema).expect("registers")), "the owners fact is still answered");
+        assert!(answer["owners"]["traits"].as_array().is_some_and(|t| t.len() == 3), "{answer}");
     }
 
     #[test]
@@ -4769,7 +4785,7 @@ orbital O {
                             ["os/spawn", "sleep", [seconds], { "cwd": null, "env": null, "stdin": "null", "stdout": "null", "stderr": "null", "detached": false },
                                 { "key": "spawn", "emit": { "success": "SPAWNED", "failure": "FAILED" } }]] },
                         { "from": "running", "to": "running", "event": "SPAWNED", "effects": [
-                            ["os/wait", "@payload.pid", { "key": "wait", "emit": { "success": "WAITED", "failure": "FAILED" } }]] },
+                            ["os/wait", "@payload.value.pid", { "key": "wait", "emit": { "success": "WAITED", "failure": "FAILED" } }]] },
                         { "from": "running", "to": "done", "event": "WAITED", "effects": [["set", "@entity.done", true]] },
                         { "from": "running", "to": "idle", "event": "FAILED" }
                     ] } }] }] }))
