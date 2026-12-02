@@ -764,9 +764,10 @@ fn stamp_and_validate(
 
 /// The issues of a validation report, as the `{ code, message, path?, line?, column? }` findings both hosts answer.
 /// The shell's prebuilt web client copied to `<output>/web-client` with the program's runtime files (the client-mode
-/// `packages/client/public`) laid over it: the folder `orb serve` serves. With a `shell_origin`, the shell's own folders
-/// stay where they are published: only its top-level files are written (each HTML page naming that origin) beside the
-/// runtime files, so the page loads the shell from there and fetches `client.json` and the program from its own origin.
+/// `packages/client/public`) laid over it: the folder `orb serve` serves, its pages naming the shell at the site root. With a
+/// `shell_origin` (where shell builds are published), the shell's folders go to `<output>/web-shell/<build>/` instead, the
+/// build named by their content, and only its top-level files are written beside the runtime files, each page naming
+/// `<origin>/<build>/`: the page loads the shell from there and fetches `client.json` and the program from its own origin.
 fn copy_web_client(built: Option<&Path>, output: &Path, shell_origin: Option<&str>) -> Result<PathBuf, SubstrateFailure> {
     let built = built.ok_or_else(|| {
         failure("program/eval: the typescript shell ships no prebuilt web client: run `orb update` (in a shell checkout, build it with `node tooling/scripts/build-web-client.mjs`)")
@@ -787,21 +788,22 @@ fn copy_web_client(built: Option<&Path>, output: &Path, shell_origin: Option<&st
         }
         Ok(())
     }
-    fn copy_top_level(from: &Path, to: &Path, origin: &str) -> Result<(), String> {
+    fn lay_out(from: &Path, to: &Path, origin: Option<&str>, shell_dir: Option<&Path>) -> Result<(), String> {
         std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
         for entry in std::fs::read_dir(from).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                continue;
-            }
             let name = entry.file_name();
-            let target = to.join(&name);
-            if entry.path().extension().is_some_and(|ext| ext == "html") {
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                copy(&entry.path(), &shell_dir.unwrap_or(to).join(&name)).map_err(|e| e.to_string())?;
+            } else if entry.path().extension().is_some_and(|ext| ext == "html") {
                 let html = std::fs::read_to_string(entry.path()).map_err(|e| format!("{}: {e}", entry.path().display()))?;
-                let html = html_naming_shell_origin(&html, origin).map_err(|e| format!("{}: {e}", entry.path().display()))?;
-                std::fs::write(target, html).map_err(|e| e.to_string())?;
+                let html = match origin {
+                    Some(origin) => html_naming_shell_origin(&html, origin).map_err(|e| format!("{}: {e}", entry.path().display()))?,
+                    None => html_naming_shell_origin_unchecked(&html, "/"),
+                };
+                std::fs::write(to.join(&name), html).map_err(|e| e.to_string())?;
             } else {
-                std::fs::copy(entry.path(), target).map_err(|e| e.to_string())?;
+                std::fs::copy(entry.path(), to.join(&name)).map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -811,26 +813,62 @@ fn copy_web_client(built: Option<&Path>, output: &Path, shell_origin: Option<&st
         return Err(failure("program/eval: the client-mode generate wrote no client.json for the web client to read: generate with `mode: client`"));
     }
     let target = output.join("web-client");
+    let shells = output.join("web-shell");
     let origin = shell_origin.map(shell_origin_prefix).transpose()?;
-    let copied = (if target.exists() { std::fs::remove_dir_all(&target) } else { Ok(()) })
+    let clear = |dir: &Path| if dir.exists() { std::fs::remove_dir_all(dir) } else { Ok(()) };
+    let copied = clear(&target)
+        .and_then(|()| clear(&shells))
         .map_err(|e| e.to_string())
         .and_then(|()| match &origin {
-            Some(origin) => copy_top_level(built, &target, origin),
-            None => copy(built, &target).map_err(|e| e.to_string()),
+            Some(origin) => {
+                let build = shell_build(built)?;
+                lay_out(built, &target, Some(&format!("{origin}{build}/")), Some(&shells.join(&build)))
+            }
+            None => lay_out(built, &target, None, None),
         })
         .and_then(|()| copy(&public, &target).map_err(|e| e.to_string()));
     copied.map_err(|e| failure(format!("program/eval: laying out the web client in {}: {e}", target.display())))?;
     Ok(target)
 }
 
-/// The shell's published folder, as `<origin>/`: an absolute http(s) URL.
+/// A shell build's name: the first 16 hex digits of the SHA-256 of every file under its folders (path, length, bytes, in
+/// path order). Its top-level files are each app's own, so they do not name it.
+fn shell_build(built: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    fn files(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = format!("{rel}{}", entry.file_name().to_string_lossy());
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                files(&entry.path(), &format!("{name}/"), out)?;
+            } else if !rel.is_empty() {
+                out.push((name, entry.path()));
+            }
+        }
+        Ok(())
+    }
+    let mut all = Vec::new();
+    files(built, "", &mut all)?;
+    all.sort();
+    let mut hash = Sha256::new();
+    for (name, path) in all {
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(&bytes);
+    }
+    Ok(hash.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect())
+}
+
+/// Where shell builds are published, as `<origin>/`: an absolute http(s) URL.
 fn shell_origin_prefix(origin: &str) -> Result<String, SubstrateFailure> {
     let rest = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"));
     match rest {
         Some(rest) if !rest.is_empty() && !rest.starts_with('/') && !origin.contains(['?', '#']) => {
             Ok(if origin.ends_with('/') { origin.to_string() } else { format!("{origin}/") })
         }
-        _ => Err(failure(format!("program/eval: `shellOrigin` is the shell's published folder as an absolute http(s) URL, not {origin:?}"))),
+        _ => Err(failure(format!("program/eval: `shellOrigin` is where shell builds are published, an absolute http(s) URL, not {origin:?}"))),
     }
 }
 
@@ -846,7 +884,11 @@ fn html_naming_shell_origin(html: &str, origin: &str) -> Result<String, String> 
             }
         }
     }
-    Ok(html.replace("src=\"./", &format!("src=\"{origin}")).replace("href=\"./", &format!("href=\"{origin}")))
+    Ok(html_naming_shell_origin_unchecked(html, origin))
+}
+
+fn html_naming_shell_origin_unchecked(html: &str, origin: &str) -> String {
+    html.replace("src=\"./", &format!("src=\"{origin}")).replace("href=\"./", &format!("href=\"{origin}"))
 }
 
 /// `webClient` is the copied prebuilt web client, null when the generate asked for none.
@@ -3285,42 +3327,79 @@ orbital O {
     }
 
     #[test]
-    fn a_shell_origin_writes_the_runtime_files_and_pages_naming_the_origin_not_the_shell() {
+    fn a_shell_origin_writes_the_runtime_files_and_pages_naming_the_shell_build_beside_it() {
         let (_shell, built, out) = built_shell_and_runtime(
             "<script type=\"module\" crossorigin src=\"./assets/main.js\"></script><link rel=\"stylesheet\" href=\"./assets/main.css\">",
         );
-        let target = copy_web_client(Some(&built), out.path(), Some("https://shell.almadar.io/b1")).expect("lays out");
+        let target = copy_web_client(Some(&built), out.path(), Some("https://shell.almadar.io")).expect("lays out");
+        let builds: Vec<String> =
+            std::fs::read_dir(out.path().join("web-shell")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(builds.len(), 1, "{builds:?}");
+        let build = &builds[0];
+        assert_eq!(build.len(), 16, "{build}");
         assert_eq!(
             std::fs::read_to_string(target.join("index.html")).unwrap(),
-            "<script type=\"module\" crossorigin src=\"https://shell.almadar.io/b1/assets/main.js\"></script><link rel=\"stylesheet\" href=\"https://shell.almadar.io/b1/assets/main.css\">"
+            format!("<script type=\"module\" crossorigin src=\"https://shell.almadar.io/{build}/assets/main.js\"></script><link rel=\"stylesheet\" href=\"https://shell.almadar.io/{build}/assets/main.css\">")
         );
-        assert!(std::fs::read_to_string(target.join("native-sign-in.html")).unwrap().contains("src=\"https://shell.almadar.io/b1/assets/nativeSignIn.js\""));
+        assert!(std::fs::read_to_string(target.join("native-sign-in.html")).unwrap().contains(&format!("src=\"https://shell.almadar.io/{build}/assets/nativeSignIn.js\"")));
         assert_eq!(std::fs::read_to_string(target.join("orbital-push-sw.js")).unwrap(), "sw");
         for runtime in ["client.json", "themes.css", "assets/program.abc.orb"] {
             assert!(target.join(runtime).is_file(), "{runtime}");
         }
         assert!(!target.join("assets/main.js").exists());
         assert!(!target.join("assets/kernel.wasm").exists());
+        let shell = out.path().join("web-shell").join(build);
+        assert_eq!(std::fs::read_to_string(shell.join("assets/main.js")).unwrap(), "main");
+        assert_eq!(std::fs::read_to_string(shell.join("assets/kernel.wasm")).unwrap(), "wasm");
+        assert!(!shell.join("index.html").exists() && !shell.join("orbital-push-sw.js").exists());
     }
 
     #[test]
-    fn control_without_a_shell_origin_the_shell_is_copied_and_its_pages_are_untouched() {
+    fn the_shell_build_is_named_by_its_content() {
         let html = "<script type=\"module\" src=\"./assets/main.js\"></script>";
+        let build_of = |built: &Path, out: &Path| {
+            copy_web_client(Some(built), out, Some("https://shell.almadar.io/")).expect("lays out");
+            let mut names: Vec<String> =
+                std::fs::read_dir(out.join("web-shell")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            assert_eq!(names.len(), 1, "an earlier build's folder stays: {names:?}");
+            names.remove(0)
+        };
         let (_shell, built, out) = built_shell_and_runtime(html);
+        let first = build_of(&built, out.path());
+        assert_eq!(build_of(&built, out.path()), first, "the same shell names the same build");
+        std::fs::write(built.join("index.html"), "<script type=\"module\" src=\"./assets/main.js\" data-x></script>").unwrap();
+        assert_eq!(build_of(&built, out.path()), first, "control: a page is the app's, not the build's");
+        std::fs::write(built.join("assets/kernel.wasm"), "wasm2").unwrap();
+        assert_ne!(build_of(&built, out.path()), first, "a changed asset is another build");
+    }
+
+    #[test]
+    fn without_a_shell_origin_the_shell_is_copied_and_its_pages_name_the_site_root() {
+        let (_shell, built, out) = built_shell_and_runtime("<script type=\"module\" src=\"./assets/main.js\"></script>");
         let target = copy_web_client(Some(&built), out.path(), None).expect("copies");
-        assert_eq!(std::fs::read_to_string(target.join("index.html")).unwrap(), html);
+        assert_eq!(std::fs::read_to_string(target.join("index.html")).unwrap(), "<script type=\"module\" src=\"/assets/main.js\"></script>");
+        assert!(std::fs::read_to_string(target.join("native-sign-in.html")).unwrap().contains("src=\"/assets/nativeSignIn.js\""));
         assert_eq!(std::fs::read_to_string(target.join("assets/main.js")).unwrap(), "main");
         assert_eq!(std::fs::read_to_string(target.join("assets/kernel.wasm")).unwrap(), "wasm");
         assert!(target.join("client.json").is_file());
+        assert!(!out.path().join("web-shell").exists());
+    }
+
+    #[test]
+    fn control_without_a_shell_origin_a_shell_built_for_the_site_root_is_copied_as_it_is() {
+        let html = "<script type=\"module\" src=\"/assets/main.js\"></script>";
+        let (_shell, built, out) = built_shell_and_runtime(html);
+        let target = copy_web_client(Some(&built), out.path(), None).expect("copies");
+        assert_eq!(std::fs::read_to_string(target.join("index.html")).unwrap(), html);
     }
 
     #[test]
     fn control_a_shell_origin_refuses_a_shell_built_for_the_site_root_and_an_origin_that_is_not_a_url() {
         let (_shell, built, out) = built_shell_and_runtime("<script type=\"module\" src=\"/assets/main.js\"></script>");
-        let root_built = copy_web_client(Some(&built), out.path(), Some("https://shell.almadar.io/b1/")).unwrap_err().message;
+        let root_built = copy_web_client(Some(&built), out.path(), Some("https://shell.almadar.io")).unwrap_err().message;
         assert!(root_built.contains("--base ./"), "{root_built}");
         let (_shell, built, out) = built_shell_and_runtime("<script type=\"module\" src=\"./assets/main.js\"></script>");
-        for origin in ["shell.almadar.io/b1", "https://", "ftp://shell.almadar.io", "https://shell.almadar.io/b1?x=1"] {
+        for origin in ["shell.almadar.io", "https://", "ftp://shell.almadar.io", "https://shell.almadar.io/?x=1"] {
             let refused = copy_web_client(Some(&built), out.path(), Some(origin)).unwrap_err().message;
             assert!(refused.contains("absolute http(s) URL"), "{origin}: {refused}");
         }
@@ -3328,7 +3407,7 @@ orbital O {
 
     #[test]
     fn a_shell_origin_without_the_web_client_is_refused() {
-        let refusal = generate_with(serde_json::json!({ "generate": { "path": "/n.lolo", "output": "/o", "shell": "typescript", "shellOrigin": "https://shell.almadar.io/b1/" } }))
+        let refusal = generate_with(serde_json::json!({ "generate": { "path": "/n.lolo", "output": "/o", "shell": "typescript", "shellOrigin": "https://shell.almadar.io" } }))
             .unwrap_err()
             .message;
         assert!(refusal.contains("only with `webClient`"), "{refusal}");
