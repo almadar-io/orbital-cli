@@ -11,7 +11,49 @@ struct Document {
     path: PathBuf,
     schema: OrbitalSchema,
     map: LoloSourceMap,
+    lines: orbital_lolo::source_map::LineStarts,
     source: String,
+}
+
+/// `program/read { loaded: true, path }`: `{ files }`, the sorted paths of every file resolving the program read: the
+/// program's own (as given) and each file it reaches through `uses`, at any depth, each once (the imports `inspect`
+/// answers, without the models built from them).
+pub(crate) fn loaded(source: &str, options: &Value) -> Result<Value, SubstrateFailure> {
+    if let Some(other) = options
+        .as_object()
+        .and_then(|o| o.keys().find(|k| !["loaded", "path"].contains(&k.as_str())))
+    {
+        return Err(failure(format!(
+            "program/read: unsupported option \"{other}\" with `loaded`"
+        )));
+    }
+    let path = options
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|p| Path::new(p).is_absolute())
+        .ok_or_else(|| {
+            failure("program/read loaded: path must be the original absolute .lolo path")
+        })?;
+    let schema = orbital_lolo::parse_and_lower_str_at(source, path)
+        .map_err(|e| failure(format!("program/read loaded: {}", e.render_with_hint())))?;
+    orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+    let mut compiler = orbital_compiler::CompilerOptions::from_env();
+    let session = InlineSession::default();
+    compiler.inline.session = Some(session.clone());
+    orbital_compiler::phases::lazy::resolve_program_with_path(
+        schema,
+        &compiler,
+        Some(Path::new(path)),
+    )
+    .map_err(|e| failure(format!("program/read loaded: {e}")))?;
+    let mut files = std::collections::BTreeSet::from([PathBuf::from(path)]);
+    session.each_loaded_schema(&mut |loaded| {
+        files.insert(
+            std::fs::canonicalize(&loaded.source_path)
+                .unwrap_or_else(|_| loaded.source_path.clone()),
+        );
+    });
+    Ok(json!({ "files": files }))
 }
 
 pub(crate) fn inspect(source: &str, options: &Value) -> Result<Value, SubstrateFailure> {
@@ -30,6 +72,7 @@ pub(crate) fn inspect(source: &str, options: &Value) -> Result<Value, SubstrateF
             "program/read inspect: version must be a nonnegative integer",
         ));
     }
+    let anchors_only = options.get("anchors").and_then(Value::as_bool) == Some(true);
     let (schema, map) = orbital_lolo::parse_and_lower_str_with_map(source, path)
         .map_err(|e| failure(format!("program/read inspect: {}", e.render_with_hint())))?;
     orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
@@ -51,16 +94,17 @@ pub(crate) fn inspect(source: &str, options: &Value) -> Result<Value, SubstrateF
             path: path.into(),
             schema: original,
             map,
+            lines: orbital_lolo::source_map::LineStarts::new(source),
             source: source.to_string(),
         },
     );
     let mut imports = Vec::new();
     let mut imported = Vec::new();
     session.each_loaded_schema(&mut |loaded| {
-        imports.push(
+        if !anchors_only { imports.push(
             json!({"path": std::fs::canonicalize(&loaded.source_path).unwrap_or_else(|_| loaded.source_path.clone()), "specifier": loaded.import_path,
             "program": loaded.schema.name, "authoredProgram": loaded.schema}),
-        );
+        ); }
         imported.push(loaded.clone());
     });
     for loaded in imported {
@@ -92,6 +136,7 @@ pub(crate) fn inspect(source: &str, options: &Value) -> Result<Value, SubstrateF
                 Document {
                     path: actual_path,
                     schema: loaded.schema,
+                    lines: orbital_lolo::source_map::LineStarts::new(&text),
                     source: text,
                     map,
                 },
@@ -102,7 +147,13 @@ pub(crate) fn inspect(source: &str, options: &Value) -> Result<Value, SubstrateF
     let root_document = documents
         .get(Path::new(path))
         .ok_or_else(|| failure("program/read inspect: original document is unavailable"))?;
-    let composition = composition_bindings(&program, &authored_program, &origins, root_document)?;
+    let composition = composition_bindings(
+        &program,
+        &authored_program,
+        &origins,
+        root_document,
+        &documents,
+    )?;
     let mut anchors = Vec::new();
     collect_anchors(
         &program,
@@ -129,6 +180,20 @@ pub(crate) fn inspect(source: &str, options: &Value) -> Result<Value, SubstrateF
     }
     collect_lazy(&lazy, &documents, &origins, &mut lazy_maps);
     sort_anchors(&mut anchors);
+    if anchors_only {
+        return Ok(
+            json!({"program": program, "sourceMap": anchors, "composition": composition, "lazy": lazy_maps,
+            "path": path, "version": options.get("version"), "columnEncoding": "unicode-scalar", "lengthEncoding": "utf-8-bytes", "lineBase": 1, "columnBase": 1}),
+        );
+    }
+    let mut paths_by_trait: std::collections::HashMap<&str, std::collections::BTreeSet<&str>> =
+        std::collections::HashMap::new();
+    for anchor in &anchors {
+        if let (Some(trait_id), Some(path)) = (anchor["traitId"].as_str(), anchor["path"].as_str())
+        {
+            paths_by_trait.entry(trait_id).or_default().insert(path);
+        }
+    }
     let mut definitions = Vec::new();
     for orbital in &program.orbitals {
         for reference in &orbital.traits {
@@ -136,11 +201,7 @@ pub(crate) fn inspect(source: &str, options: &Value) -> Result<Value, SubstrateF
                 if let Some(id) = &definition.id {
                     let fingerprint = orbital_core::schema::trait_execution_fingerprint(definition)
                         .map_err(|e| failure(e.to_string()))?;
-                    let paths: std::collections::BTreeSet<&str> = anchors
-                        .iter()
-                        .filter(|anchor| anchor["traitId"].as_str() == Some(id.as_str()))
-                        .filter_map(|anchor| anchor["path"].as_str())
-                        .collect();
+                    let paths = paths_by_trait.get(id.as_str()).cloned().unwrap_or_default();
                     let source_path = if paths.len() == 1 {
                         paths.first().copied()
                     } else {
@@ -182,15 +243,39 @@ fn composition_bindings(
     authored: &OrbitalSchema,
     origins: &orbital_compiler::loader::SourceTraitOrigins,
     root_document: &Document,
+    documents: &BTreeMap<PathBuf, Document>,
 ) -> Result<Vec<Value>, SubstrateFailure> {
     let root_source =
         std::fs::canonicalize(&root_document.path).unwrap_or_else(|_| root_document.path.clone());
     let mut bindings = Vec::new();
+    let mut composed = Vec::new();
     for orbital in &program.orbitals {
         for tr in &orbital.traits {
             let Some(id) = tr.trait_decl_id() else {
                 continue;
             };
+            if let Some((file, declaration)) = origins
+                .get(&(root_source.clone(), id.to_string()))
+                .and_then(|o| o.composed_at.as_ref())
+                .filter(|(file, _)| file != &root_source)
+            {
+                if let Some(doc) = documents.get(file) {
+                    for (oi, source_orbital) in doc.schema.orbitals.iter().enumerate() {
+                        for (ti, source_trait) in source_orbital.traits.iter().enumerate() {
+                            if source_trait.trait_decl_id() != Some(declaration.as_str()) {
+                                continue;
+                            }
+                            let pointer = format!("orbitals[{oi}].traits[{ti}]");
+                            let source_location = doc
+                                .map
+                                .lookup_detailed(&pointer)
+                                .and_then(|(span, exact)| source_location(doc, span, exact));
+                            composed.push(json!({"source": source_location, "traitId": id, "kind": "trait-reference", "authoredPointer": pointer,
+                                "traitOverrideKey": null, "binding": source_trait}));
+                        }
+                    }
+                }
+            }
             if let Some((oi, key)) = origins
                 .get(&(root_source.clone(), id.to_string()))
                 .and_then(|o| o.root_callsite.as_ref())
@@ -220,14 +305,17 @@ fn composition_bindings(
             }
         }
     }
+    bindings.extend(composed);
     Ok(bindings)
 }
 
 fn source_location(doc: &Document, span: orbital_lolo::ast::Span, exact: bool) -> Option<Value> {
-    let range = orbital_lolo::source_map::source_range(&doc.source, span)?;
+    let range = orbital_lolo::source_map::source_range_in(&doc.source, &doc.lines, span)?;
     let mut location = json!({"path": doc.path, "line": span.line, "column": span.col,
         "length": range.byte_length, "endLine": range.end_line, "endColumn": range.end_column, "exact": exact});
-    if let Some(scope) = orbital_lolo::source_map::source_scope_range(&doc.source, span) {
+    if let Some(scope) =
+        orbital_lolo::source_map::source_scope_range_in(&doc.source, &doc.lines, span)
+    {
         location["scopeEndLine"] = json!(scope.end_line);
         location["scopeEndColumn"] = json!(scope.end_column);
         location["scopeLength"] = json!(scope.byte_length);
@@ -564,6 +652,255 @@ orbital CopyTwo = V.orbitals.Inner {}
             "NEXT"
         );
         assert!(!reply["imports"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn each_definitions_source_candidates_are_the_paths_of_the_anchors_carrying_its_trait() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("atom.lolo"), ATOM).unwrap();
+        std::fs::write(dir.path().join("twin.lolo"), ATOM).unwrap();
+        let twin = std::fs::canonicalize(dir.path().join("twin.lolo")).unwrap();
+        let source = r#"app candidates-consumer [version: "1.0.0"]
+uses A from "./atom"
+uses B from "./twin"
+orbital Consumer {
+  entity Item [runtime] {
+    id : string!
+    text : string = ""
+  }
+  trait Reading = A.traits.Cycle -> Item {}
+  trait TwinReading = B.traits.Cycle -> Item {}
+}
+orbital Imported = A.orbitals.Mechanism {}
+"#;
+        let reply = inspect(source, &json!({"path": dir.path().join("consumer.lolo")})).unwrap();
+        let anchors = reply["sourceMap"].as_array().unwrap();
+        let definitions = reply["definitions"].as_array().unwrap();
+        assert_eq!(definitions.len(), 3);
+        for definition in definitions {
+            let expected: std::collections::BTreeSet<&str> = anchors
+                .iter()
+                .filter(|a| a["traitId"] == definition["traitId"])
+                .filter_map(|a| a["path"].as_str())
+                .collect();
+            let got: std::collections::BTreeSet<&str> = definition["sourceCandidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p.as_str().unwrap())
+                .collect();
+            assert!(!got.is_empty());
+            assert_eq!(got, expected);
+        }
+        let twin_id = &reply["program"]["orbitals"][0]["traits"][1]["id"];
+        let twin_definition = definitions
+            .iter()
+            .find(|d| &d["traitId"] == twin_id)
+            .unwrap();
+        assert_eq!(
+            twin_definition["sourceCandidates"],
+            json!([twin.to_string_lossy()])
+        );
+        assert_eq!(
+            twin_definition["sourceDeclaration"]["path"],
+            twin.to_string_lossy().as_ref()
+        );
+    }
+
+    #[test]
+    fn anchors_answers_the_program_and_its_source_map_as_inspect_does_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("atom.lolo"), ATOM).unwrap();
+        let source = r#"app anchors-consumer [version: "1.0.0"]
+uses A from "./atom"
+orbital Imported = A.orbitals.Mechanism {}
+"#;
+        let path = dir.path().join("consumer.lolo");
+        let full = inspect(source, &json!({"path": path, "version": 3})).unwrap();
+        let light = inspect(
+            source,
+            &json!({"path": path, "version": 3, "anchors": true}),
+        )
+        .unwrap();
+        assert!(!full["sourceMap"].as_array().unwrap().is_empty());
+        for key in [
+            "program",
+            "sourceMap",
+            "composition",
+            "lazy",
+            "path",
+            "version",
+            "columnEncoding",
+            "lengthEncoding",
+            "lineBase",
+            "columnBase",
+        ] {
+            assert_eq!(light[key], full[key], "{key}");
+        }
+        let keys: std::collections::BTreeSet<&str> = light
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "columnBase",
+                "columnEncoding",
+                "composition",
+                "lazy",
+                "lengthEncoding",
+                "lineBase",
+                "path",
+                "program",
+                "sourceMap",
+                "version"
+            ]
+            .into()
+        );
+        assert!(full.get("types").is_some() && full.get("imports").is_some());
+        let unflagged = inspect(
+            source,
+            &json!({"path": path, "version": 3, "anchors": false}),
+        )
+        .unwrap();
+        assert_eq!(unflagged, full);
+    }
+
+    #[test]
+    fn loaded_answers_the_files_inspect_reads_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("atom.lolo"), ATOM).unwrap();
+        std::fs::write(dir.path().join("unused.lolo"), ATOM).unwrap();
+        let source = r#"app loaded-consumer [version: "1.0.0"]
+uses A from "./atom"
+orbital Imported = A.orbitals.Mechanism {}
+"#;
+        let path = dir.path().join("consumer.lolo");
+        let options = json!({"path": path});
+        let inspected = inspect(source, &options).unwrap();
+        let mut expected: Vec<String> = inspected["imports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["path"].as_str().unwrap().to_string())
+            .collect();
+        expected.push(path.to_string_lossy().into_owned());
+        expected.sort();
+        expected.dedup();
+        let answer = loaded(source, &json!({"loaded": true, "path": path})).unwrap();
+        assert_eq!(answer, json!({ "files": expected }));
+        assert_eq!(
+            answer["files"].as_array().unwrap().len(),
+            2,
+            "the program and its one import, not the file it never uses"
+        );
+        assert!(
+            loaded(source, &json!({"loaded": true, "path": "consumer.lolo"}))
+                .unwrap_err()
+                .message
+                .contains("absolute")
+        );
+        assert!(
+            loaded(source, &json!({"loaded": true, "path": path, "version": 1}))
+                .unwrap_err()
+                .message
+                .contains("unsupported option \"version\"")
+        );
+    }
+
+    #[test]
+    fn a_trait_composed_in_a_nested_file_names_the_line_that_composes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("atom.lolo"), ATOM).unwrap();
+        let planner_source = r#"app planner-inspection [version: "1.0.0"]
+uses A from "./atom"
+orbital Planner {
+  entity Item [runtime] {
+    id : string!
+    text : string = ""
+  }
+  trait Reading = A.traits.Cycle -> Item {}
+  trait Board -> Item {
+    initial: idle
+    state idle {
+      INIT -> idle
+        (render-ui main { type: "stack", children: [
+          @(A.traits.Cycle -> Item {})
+        ] })
+    }
+  }
+}
+"#;
+        let planner = dir.path().join("nested-board.lolo");
+        std::fs::write(&planner, planner_source).unwrap();
+        let planner = std::fs::canonicalize(planner).unwrap();
+        let source = r#"app nested-composition-consumer [version: "1.0.0"]
+uses P from "./nested-board"
+orbital Host = P.orbitals.Planner {}
+"#;
+        let reply = inspect(source, &json!({"path":dir.path().join("consumer.lolo")})).unwrap();
+        let line_of = |needle: &str| {
+            planner_source
+                .lines()
+                .position(|l| l.contains(needle))
+                .unwrap()
+                + 1
+        };
+        let traits = reply["program"]["orbitals"][0]["traits"]
+            .as_array()
+            .unwrap();
+        let composed = |name: &str| {
+            let id = &traits
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is not among {traits:?}"))["id"];
+            reply["composition"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| &c["traitId"] == id && c["kind"] == "trait-reference")
+                .cloned()
+                .collect::<Vec<Value>>()
+        };
+        let reading = composed("HostReading");
+        assert_eq!(reading.len(), 1, "{reading:?}");
+        assert_eq!(
+            reading[0]["source"]["path"],
+            planner.to_string_lossy().as_ref()
+        );
+        assert_eq!(reading[0]["source"]["line"], line_of("trait Reading"));
+        let inline_name = traits
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .find(|n| n.contains("Inline"))
+            .unwrap()
+            .to_string();
+        let inline = composed(&inline_name);
+        assert_eq!(inline.len(), 1, "{inline:?}");
+        assert_eq!(
+            inline[0]["source"]["path"],
+            planner.to_string_lossy().as_ref()
+        );
+        assert_eq!(inline[0]["source"]["line"], line_of("@(A.traits.Cycle"));
+        assert!(
+            composed("HostBoard").is_empty(),
+            "a trait written in place composes nothing"
+        );
+        let arm = reply["sourceMap"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| {
+                a["traitId"] == traits.iter().find(|t| t["name"] == "HostReading").unwrap()["id"]
+                    && a["pointer"].as_str().unwrap().ends_with("transitions[0]")
+            })
+            .unwrap();
+        assert!(
+            arm["path"].as_str().unwrap().ends_with("atom.lolo"),
+            "transitions stay where they are written"
+        );
     }
 
     #[test]

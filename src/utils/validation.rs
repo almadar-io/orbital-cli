@@ -6,8 +6,8 @@ use super::{
 };
 use crate::{SourcePosition, ValidationJsonError, ValidationJsonOutput, ValidationJsonWarning, ValidationStats};
 use orbital_compiler::phases::validation::report::{
-    passes, validate_parsed, Finding, FindingSeverity, ProgramFinding, Report, SourceLocator, SourcePosition as Position, SourceSpan,
-    ValidationInput,
+    passes, prepare_parsed, report_with_findings, validate_parsed, CoreParts, Finding, FindingSeverity, ProgramFinding, Report,
+    SourceLocator, SourcePosition as Position, SourceSpan, ValidationInput,
 };
 
 struct LoloLocator<'a>(&'a orbital_lolo::LoloSourceMap);
@@ -125,35 +125,19 @@ fn language_data_finding() -> Option<Finding> {
     Some(from_json_error(super::detect::language_data_json_error(&error)))
 }
 
-/// The report for the file at `path`: discovery, read, parse, then the compiler pipeline. Never bails on a finding;
-/// a failure that stops validation is the report's one error.
-pub(crate) fn findings_report(
-    path: &std::path::Path,
-    patterns_path: Option<&std::path::Path>,
-    services_path: Option<&std::path::Path>,
-    program_findings: &[ProgramFinding],
-) -> anyhow::Result<Report> {
-    if let Some(refused) = language_data_finding() {
-        return Ok(Report::refused(refused));
-    }
-    let extra_patterns = load_extra_patterns(path, patterns_path);
-    let service_registry = load_services_registry(services_path)?;
-    let options = orbital_compiler::CompilerOptions::from_env();
-    if let Some(refused) = orbital_compiler::phases::validation::report::discovery_refusal(&options) {
-        return Ok(Report::refused(refused));
-    }
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) => {
-            return Ok(Report::refused(Finding {
-                code: "FILE_READ_ERROR".to_string(),
-                message: format!("Failed to read schema file: {e}"),
-                ..Finding::default()
-            }))
-        }
-    };
-    let (schema, source_map) = match super::parse_schema_auto_typed_with_map(&content, &path.display().to_string()) {
-        Ok(parsed) => parsed,
+type Parsed = (String, orbital_core::schema::OrbitalSchema, Option<orbital_lolo::LoloSourceMap>);
+
+/// The file at `path` read and parsed, or the report that refuses it (with the lint's `program_findings` beside a parse error).
+fn parsed(path: &std::path::Path, program_findings: &[ProgramFinding]) -> Result<Parsed, Report> {
+    let content = std::fs::read_to_string(path).map_err(|e| {
+        Report::refused(Finding {
+            code: "FILE_READ_ERROR".to_string(),
+            message: format!("Failed to read schema file: {e}"),
+            ..Finding::default()
+        })
+    })?;
+    match super::parse_schema_auto_typed_with_map(&content, &path.display().to_string()) {
+        Ok((schema, source_map)) => Ok((content, schema, source_map)),
         Err(e) => {
             let mut report = Report {
                 errors: typed_parse_error_to_json(&e, Some(&content)).into_iter().map(from_json_error).collect(),
@@ -169,8 +153,123 @@ pub(crate) fn findings_report(
                     FindingSeverity::Warning => report.warnings.push(f),
                 }
             }
-            return Ok(report);
+            Err(report)
         }
+    }
+}
+
+/// A program's report up to the lint's findings, with the source it was read from and every file the work read.
+struct Prepared {
+    content: String,
+    source_map: Option<orbital_lolo::LoloSourceMap>,
+    parts: CoreParts,
+    reads: orbital_core::read_set::ReadSet,
+}
+
+type PreparedKey = (std::path::PathBuf, Option<std::path::PathBuf>, Option<std::path::PathBuf>);
+type PreparedCell = std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<Prepared>>>>;
+
+/// The report a `prepare` asked for, by program, held until the next report of that program takes it.
+static PREPARED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PreparedKey, PreparedCell>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn prepared_key(path: &std::path::Path, patterns_path: Option<&std::path::Path>, services_path: Option<&std::path::Path>) -> PreparedKey {
+    (path.to_path_buf(), patterns_path.map(std::path::Path::to_path_buf), services_path.map(std::path::Path::to_path_buf))
+}
+
+/// The program at `path` validated up to the lint's findings; `None` when it does not get that far (unread, unparsed,
+/// refused), which the full report answers itself.
+fn prepare(path: &std::path::Path, patterns_path: Option<&std::path::Path>, services_path: Option<&std::path::Path>) -> Option<std::sync::Arc<Prepared>> {
+    orbital_core::read_set::begin();
+    orbital_core::read_set::note(path);
+    let prepared = (|| {
+        let extra_patterns = load_extra_patterns(path, patterns_path);
+        let service_registry = load_services_registry(services_path).ok()?;
+        let options = orbital_compiler::CompilerOptions::from_env();
+        let (content, schema, source_map) = parsed(path, &[]).ok()?;
+        let language = match detect_language(&content) {
+            Some(lang) if lang != "en" => orbital_compiler::SchemaLanguage::NonLatin(lang),
+            _ => orbital_compiler::SchemaLanguage::English,
+        };
+        let locator = source_map.as_ref().map(LoloLocator);
+        let parts = prepare_parsed(
+            ValidationInput {
+                schema,
+                resources_beside: Some(path),
+                locator: locator.as_ref().map(|l| l as &dyn SourceLocator),
+                language,
+                path,
+                extra_patterns,
+                service_registry,
+                program_findings: &[],
+            },
+            &options,
+        )
+        .ok()?;
+        Some((content, source_map, parts))
+    })();
+    let reads = orbital_core::read_set::end();
+    prepared.map(|(content, source_map, parts)| std::sync::Arc::new(Prepared { content, source_map, parts, reads }))
+}
+
+/// [`findings_report`] from a prepared program: the lint's findings placed in it, as the full report places them.
+fn prepared_report(prepared: &Prepared, program_findings: &[ProgramFinding]) -> Report {
+    let locator = prepared.source_map.as_ref().map(LoloLocator);
+    let mut report = report_with_findings(&prepared.parts, program_findings, locator.as_ref().map(|l| l as &dyn SourceLocator));
+    let mut warnings = source_findings(&prepared.content);
+    warnings.append(&mut report.warnings);
+    report.warnings = warnings;
+    report
+}
+
+/// `program/validate { report, prepare: true }`: the report of the program at `path` without lint findings, while the
+/// work up to them is held for the next report of the program (the one carrying the lint's findings), so a caller
+/// runs it beside its lint. That report takes it when every file it read is unchanged, and waits for it while it runs.
+pub(crate) fn prepared_validation_report(
+    path: &std::path::Path,
+    patterns_path: Option<&std::path::Path>,
+    services_path: Option<&std::path::Path>,
+    deny_warnings: bool,
+) -> anyhow::Result<ValidationJsonOutput> {
+    if language_data_finding().is_some() || orbital_compiler::phases::validation::report::discovery_refusal(&orbital_compiler::CompilerOptions::from_env()).is_some() {
+        return validation_report(path, patterns_path, services_path, deny_warnings, &[]);
+    }
+    let cell = PreparedCell::default();
+    PREPARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(prepared_key(path, patterns_path, services_path), std::sync::Arc::clone(&cell));
+    match cell.get_or_init(|| prepare(path, patterns_path, services_path)) {
+        Some(prepared) => Ok(json_output(prepared_report(prepared, &[]), deny_warnings)),
+        None => validation_report(path, patterns_path, services_path, deny_warnings, &[]),
+    }
+}
+
+/// The report for the file at `path`: discovery, read, parse, then the compiler pipeline. Never bails on a finding;
+/// a failure that stops validation is the report's one error. A report a `prepare` holds for the program is taken
+/// (waited for while it runs) when every file it read is unchanged.
+pub(crate) fn findings_report(
+    path: &std::path::Path,
+    patterns_path: Option<&std::path::Path>,
+    services_path: Option<&std::path::Path>,
+    program_findings: &[ProgramFinding],
+) -> anyhow::Result<Report> {
+    if let Some(refused) = language_data_finding() {
+        return Ok(Report::refused(refused));
+    }
+    let extra_patterns = load_extra_patterns(path, patterns_path);
+    let service_registry = load_services_registry(services_path)?;
+    let options = orbital_compiler::CompilerOptions::from_env();
+    if let Some(refused) = orbital_compiler::phases::validation::report::discovery_refusal(&options) {
+        return Ok(Report::refused(refused));
+    }
+    let held = PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&prepared_key(path, patterns_path, services_path));
+    if let Some(prepared) = held.and_then(|cell| cell.get_or_init(|| None).clone()).filter(|prepared| prepared.reads.is_current()) {
+        return Ok(prepared_report(&prepared, program_findings));
+    }
+    let (content, schema, source_map) = match parsed(path, program_findings) {
+        Ok(parsed) => parsed,
+        Err(refused) => return Ok(refused),
     };
     let language = match detect_language(&content) {
         Some(lang) if lang != "en" => orbital_compiler::SchemaLanguage::NonLatin(lang),
@@ -196,18 +295,23 @@ pub(crate) fn findings_report(
     Ok(report)
 }
 
-/// `orb validate --json`'s report as a value: what the CLI prints and `orb mcp` returns.
-pub(crate) fn validation_report(
-    path: &std::path::Path,
-    patterns_path: Option<&std::path::Path>,
-    services_path: Option<&std::path::Path>,
-    deny_warnings: bool,
-    program_findings: &[ProgramFinding],
-) -> anyhow::Result<ValidationJsonOutput> {
-    let report = findings_report(path, patterns_path, services_path, program_findings)?;
+/// The report of the program's `ORB_I18N_*` catalog findings alone, as the full report carries them: the file is read and
+/// lowered, then checked against its own catalogs with no inline, lint or validator (a locale-only change's check).
+pub(crate) fn catalog_validation_report(path: &std::path::Path, deny_warnings: bool) -> anyhow::Result<ValidationJsonOutput> {
+    let report = match language_data_finding() {
+        Some(refused) => Report::refused(refused),
+        None => match parsed(path, &[]) {
+            Ok((_, schema, _)) => orbital_compiler::phases::validation::report::catalog_report(&schema, path),
+            Err(refused) => refused,
+        },
+    };
+    Ok(json_output(report, deny_warnings))
+}
+
+fn json_output(report: Report, deny_warnings: bool) -> ValidationJsonOutput {
     let errors: Vec<ValidationJsonError> = report.errors.into_iter().map(json_error).collect();
     let warnings: Vec<ValidationJsonWarning> = report.warnings.into_iter().map(json_warning).collect();
-    Ok(ValidationJsonOutput {
+    ValidationJsonOutput {
         success: true,
         valid: passes(errors.len(), warnings.len(), deny_warnings),
         errors: (!errors.is_empty()).then_some(errors),
@@ -218,7 +322,18 @@ pub(crate) fn validation_report(
             traits: s.traits,
             pages: s.pages,
         }),
-    })
+    }
+}
+
+/// `orb validate --json`'s report as a value: what the CLI prints and `orb mcp` returns.
+pub(crate) fn validation_report(
+    path: &std::path::Path,
+    patterns_path: Option<&std::path::Path>,
+    services_path: Option<&std::path::Path>,
+    deny_warnings: bool,
+    program_findings: &[ProgramFinding],
+) -> anyhow::Result<ValidationJsonOutput> {
+    Ok(json_output(findings_report(path, patterns_path, services_path, program_findings)?, deny_warnings))
 }
 
 #[cfg(test)]
@@ -275,6 +390,60 @@ mod tests {
         let report = validation_report(&path, None, None, false, &[]).expect("report");
         assert!(report.errors.expect("errors").iter().all(|e| e.code != "LINT_PASSED"));
         assert!(report.warnings.is_none());
+    }
+
+    fn translated_program(name: &str, transition_to: &str, ar: Option<&str>) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("orb-validation-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(dir.join("locales/en")).unwrap();
+        std::fs::create_dir_all(dir.join("locales/ar")).unwrap();
+        let program = serde_json::json!({"name":"probe","version":"1.0.0","description":"probe","locales":["en","ar"],"orbitals":[{"name":"Probe",
+            "entity":{"name":"Item","persistence":"runtime","fields":[{"name":"id","type":"string","required":true}]},
+            "traits":[{"name":"Counter","linkedEntity":"Item","stateMachine":{
+              "states":[{"name":"idle","isInitial":true}],"events":[{"key":"GO"}],
+              "transitions":[{"from":"idle","to":transition_to,"event":"GO","effects":[["render-ui","main",{"type":"alert","title":["i18n/t","probe:hello"]}]]}]}}]}]});
+        let path = dir.join("program.orb");
+        std::fs::write(&path, program.to_string()).unwrap();
+        std::fs::write(dir.join("locales/en/probe.json"), r#"{"hello":"Hi"}"#).unwrap();
+        std::fs::write(dir.join("locales/ar/probe.json"), ar.unwrap_or("{}")).unwrap();
+        path
+    }
+
+    fn codes(errors: Option<Vec<ValidationJsonError>>) -> Vec<String> {
+        errors.unwrap_or_default().into_iter().map(|e| e.code).collect()
+    }
+
+    #[test]
+    fn the_catalog_report_answers_the_catalog_findings_the_full_report_carries() {
+        let path = translated_program("catalog-untranslated", "idle", None);
+        let catalogs = catalog_validation_report(&path, false).expect("catalog report");
+        assert_eq!(codes(catalogs.errors), vec!["ORB_I18N_KEY_UNTRANSLATED".to_string()]);
+        assert!(!catalogs.valid);
+        let full = codes(validation_report(&path, None, None, false, &[]).expect("report").errors);
+        assert!(full.contains(&"ORB_I18N_KEY_UNTRANSLATED".to_string()), "{full:?}");
+    }
+
+    #[test]
+    fn control_a_translated_program_has_a_clean_catalog_report() {
+        let path = translated_program("catalog-translated", "idle", Some(r#"{"hello":"أهلا"}"#));
+        let catalogs = catalog_validation_report(&path, true).expect("catalog report");
+        assert!(catalogs.errors.is_none() && catalogs.warnings.is_none(), "{:?}", catalogs.errors);
+        assert!(catalogs.valid);
+    }
+
+    #[test]
+    fn edge_the_catalog_report_runs_no_validator() {
+        let path = translated_program("catalog-broken-machine", "nowhere", Some(r#"{"hello":"أهلا"}"#));
+        assert!(catalog_validation_report(&path, true).expect("catalog report").valid);
+        assert!(!validation_report(&path, None, None, true, &[]).expect("report").valid, "the full report sees the unknown state");
+    }
+
+    #[test]
+    fn edge_the_catalog_report_still_refuses_a_program_that_does_not_parse() {
+        let path = std::env::temp_dir().join(format!("orb-validation-{}-catalog-unparseable.lolo", std::process::id()));
+        std::fs::write(&path, "app probe [ this does not parse").unwrap();
+        let report = catalog_validation_report(&path, false).expect("catalog report");
+        assert!(!report.valid);
+        assert!(report.errors.expect("errors")[0].position().is_some());
     }
 
     #[test]

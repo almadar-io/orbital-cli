@@ -112,6 +112,27 @@ pub(crate) struct ResolvedEntry {
     reads: orbital_core::read_set::ReadSet,
     /// The file was already a resolved program and is held as it was read (EXEC-LOAD-1).
     read_as_it_is: bool,
+    /// The references this resolution resolved, as `program/read { references }` answers them; a serving process keeps none.
+    references: Option<ResolvedReferences>,
+}
+
+/// Every trait and orbital reference a program's own resolution resolved, and each imported file's orbitals once.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ResolvedReferences {
+    pub(crate) files: orbital_core::Value,
+    pub(crate) references: orbital_core::Value,
+}
+
+impl ResolvedReferences {
+    fn taken(session: &orbital_compiler::phases::inline::InlineSession, path: &Path) -> anyhow::Result<Self> {
+        let root = path.parent().ok_or_else(|| anyhow::anyhow!("{} has no directory", path.display()))?;
+        let root = std::fs::canonicalize(root).map_err(|e| anyhow::anyhow!("Failed to read {}: {}", root.display(), e))?;
+        let answer = session.take_reference_answer(&root);
+        Ok(ResolvedReferences {
+            files: orbital_core::value_serialize::to_value(&answer.files)?,
+            references: orbital_core::value_serialize::to_value(&answer.references)?,
+        })
+    }
 }
 
 impl ResolvedEntry {
@@ -122,7 +143,7 @@ impl ResolvedEntry {
         reads: orbital_core::read_set::ReadSet,
     ) -> Self {
         let stored = cache.is_some();
-        ResolvedEntry { schema, lazy: lazy.into_iter().map(|page| LazyPage::of(page, stored)).collect(), cache, reads, read_as_it_is: false }
+        ResolvedEntry { schema, lazy: lazy.into_iter().map(|page| LazyPage::of(page, stored)).collect(), cache, reads, read_as_it_is: false, references: None }
     }
 
     pub(crate) fn schema(&self) -> &orbital_core::OrbitalSchema {
@@ -135,6 +156,10 @@ impl ResolvedEntry {
 
     pub(crate) fn read_as_it_is(&self) -> bool {
         self.read_as_it_is
+    }
+
+    pub(crate) fn references(&self) -> Option<&ResolvedReferences> {
+        self.references.as_ref()
     }
 
     pub(crate) fn has_lazy(&self) -> bool {
@@ -361,6 +386,8 @@ struct StoringProgram<'a> {
     schema: &'a orbital_core::OrbitalSchema,
     lazy: &'a [LazyPage],
     reads: &'a orbital_core::read_set::ReadSet,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    references: Option<&'a ResolvedReferences>,
 }
 
 #[derive(serde::Deserialize)]
@@ -368,6 +395,8 @@ struct StoredProgram {
     schema: orbital_core::OrbitalSchema,
     lazy: Vec<LazyPage>,
     reads: orbital_core::read_set::ReadSet,
+    #[serde(default)]
+    references: Option<ResolvedReferences>,
 }
 
 impl DerivedLazyCache {
@@ -383,7 +412,7 @@ impl DerivedLazyCache {
 
     /// Stores `entry` as the program `key` names, replacing what was stored for it.
     fn put_program(&self, key: &ResolvedKey, entry: &ResolvedEntry) {
-        let stored = orbital_core::def_refs::to_vec_with_defs(&StoringProgram { schema: &entry.schema, lazy: &entry.lazy, reads: &entry.reads })
+        let stored = orbital_core::def_refs::to_vec_with_defs(&StoringProgram { schema: &entry.schema, lazy: &entry.lazy, reads: &entry.reads, references: entry.references.as_ref() })
             .map_err(std::io::Error::other)
             .and_then(|bytes| self.write(&Self::program_file(key), &bytes));
         if let Err(e) = stored {
@@ -407,6 +436,7 @@ fn stored_program(cache: &std::sync::Arc<DerivedLazyCache>, key: &ResolvedKey) -
         cache: Some(std::sync::Arc::clone(cache) as std::sync::Arc<dyn LazyResolveCache>),
         reads: stored.reads,
         read_as_it_is: false,
+        references: stored.references.filter(|_| !orbital_core::runtime::memory_release::serving()),
     })
 }
 
@@ -425,8 +455,10 @@ fn store(
     let done = orbital_compiler::phases::lazy::resolve_program_with_path(schema, options, Some(path));
     let reads = orbital_core::read_set::end();
     let (schema, lazy) = done.map_err(|e| anyhow::anyhow!("resolve {}: {e}", path.display()))?;
+    let references = options.inline.session.as_ref().map(|session| ResolvedReferences::taken(session, path)).transpose()?;
     let mut entry = ResolvedEntry::new(schema, lazy, options.lazy_cache.0.clone(), reads);
     entry.read_as_it_is = read_as_it_is;
+    entry.references = references;
     let entry = std::sync::Arc::new(entry);
     // A resolved file is its own cache (EXEC-LOAD-1): holding it too would pin every program a host loads and unloads.
     if read_as_it_is {
@@ -457,7 +489,7 @@ fn store(
 /// The program at `path` resolved once per path and compiler settings in this process, reused while every file the
 /// resolution read, the program's own file included, is as it was read.
 pub(crate) fn resolved_file(path: &Path) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
-    let (options, key) = resolve_options(path);
+    let (options, key) = resolve_options(path, !orbital_core::runtime::memory_release::serving());
     if let Some(entry) = resolved_hit(&key, path) {
         return Ok(entry);
     }
@@ -556,7 +588,7 @@ fn resolved_by_child(key: &ResolvedKey, path: &Path) -> Option<std::sync::Arc<Re
 /// The bootloader's internal `__resolve` entry: resolve the program at `path` the way [`resolved_file`] does and store it
 /// in the disk cache before answering `{ stored }` (or `{ error }`) on stdout.
 pub(crate) fn resolve_child(path: &Path) -> serde_json::Value {
-    let (options, key) = resolve_options(path);
+    let (options, key) = resolve_options(path, false);
     match resolve_uncached(key, &options, path, true) {
         Ok(entry) => serde_json::json!({ "stored": !entry.read_as_it_is && LAZY_CACHE.is_some() }),
         Err(e) => serde_json::json!({ "error": e.to_string() }),
@@ -566,13 +598,19 @@ pub(crate) fn resolve_child(path: &Path) -> serde_json::Value {
 /// The program at `path` this process already resolved, whether or not every file it read is still unchanged: a caller
 /// that needs only part of it checks that part ([`ResolvedEntry::current_lazy_program`]).
 fn held_entry(path: &Path) -> Option<std::sync::Arc<ResolvedEntry>> {
-    let (_, key) = resolve_options(path);
+    let (_, key) = resolve_options(path, false);
     RESOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key)
 }
 
-/// The options `path` resolves with (the lazy cache attached) and the key its resolution is held under.
-fn resolve_options(path: &Path) -> (orbital_compiler::CompilerOptions, ResolvedKey) {
+/// The options `path` resolves with (the lazy cache attached, and with `references` a session that collects the
+/// references the resolution resolves) and the key its resolution is held under.
+fn resolve_options(path: &Path, references: bool) -> (orbital_compiler::CompilerOptions, ResolvedKey) {
     let mut options = orbital_compiler::CompilerOptions::from_env();
+    if references {
+        let session = orbital_compiler::phases::inline::InlineSession::default();
+        session.collect_references();
+        options.inline.session = Some(session);
+    }
     if let Some(cache) = LAZY_CACHE.as_ref() {
         options.lazy_cache = orbital_compiler::phases::lazy::LazyCache(Some(std::sync::Arc::clone(cache) as std::sync::Arc<dyn orbital_compiler::phases::lazy::LazyResolveCache>));
     }
@@ -585,6 +623,17 @@ fn resolved_file_again(path: &Path) -> anyhow::Result<std::sync::Arc<ResolvedEnt
     let options = orbital_compiler::CompilerOptions::from_env();
     RESOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&(path.to_path_buf(), settings_key(&options)));
     resolved_file(path)
+}
+
+/// [`resolved_file`] holding the references its resolution resolved: an entry held without them (a serving process
+/// keeps none) is resolved once more, collecting them.
+pub(crate) fn resolved_file_with_references(path: &Path) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
+    let entry = resolved_file(path)?;
+    if entry.references.is_some() || entry.read_as_it_is {
+        return Ok(entry);
+    }
+    let (options, key) = resolve_options(path, true);
+    resolve_uncached(key, &options, path, false)
 }
 
 /// The program at `path` and every lazy behavior with its resolved program, read for this call.
@@ -949,6 +998,42 @@ mod tests {
         path
     }
 
+    fn reference_aliases(entry: &ResolvedEntry) -> Vec<String> {
+        let references = orbital_core::json_value::value_to_json(&entry.references().expect("references").references);
+        references.as_array().expect("a list").iter().map(|r| r["alias"].as_str().unwrap_or_default().to_string()).collect()
+    }
+
+    #[test]
+    fn a_resolve_holds_the_references_its_resolution_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = resolve_file(&site_with_post(dir.path()));
+        assert_eq!(reference_aliases(&entry), ["Why"]);
+    }
+
+    #[test]
+    fn a_stored_program_reads_back_with_its_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = site_with_post(dir.path());
+        let root = tempfile::tempdir().unwrap();
+        let cache = std::sync::Arc::new(DerivedLazyCache::in_dir(root.path(), "tool-a"));
+        let key = (path.clone(), "settings-a".to_string());
+        cache.put_program(&key, &resolve_file(&path));
+        assert_eq!(reference_aliases(&stored_program(&cache, &key).expect("stored")), ["Why"]);
+    }
+
+    #[test]
+    fn control_a_program_stored_without_references_reads_back_without_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = site_with_post(dir.path());
+        let root = tempfile::tempdir().unwrap();
+        let cache = std::sync::Arc::new(DerivedLazyCache::in_dir(root.path(), "tool-a"));
+        let key = (path.clone(), "settings-a".to_string());
+        let resolved = resolve_file(&path);
+        let bare = ResolvedEntry { schema: resolved.schema.clone(), lazy: Vec::new(), cache: None, reads: resolved.reads.clone(), read_as_it_is: false, references: None };
+        cache.put_program(&key, &bare);
+        assert!(stored_program(&cache, &key).expect("stored").references().is_none());
+    }
+
     #[test]
     fn a_stored_program_reads_back_as_it_was_resolved_with_its_lazy_pages_and_reads() {
         let dir = tempfile::tempdir().unwrap();
@@ -957,7 +1042,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let cache = std::sync::Arc::new(DerivedLazyCache::in_dir(root.path(), "tool-a"));
         cache.put("slot-1", "key-1", cached("Late"));
-        let entry = ResolvedEntry { schema: resolved.schema.clone(), lazy: vec![LazyPage::of(page("Late", Some("key-1")), true)], cache: None, reads: resolved.reads.clone(), read_as_it_is: false };
+        let entry = ResolvedEntry { schema: resolved.schema.clone(), lazy: vec![LazyPage::of(page("Late", Some("key-1")), true)], cache: None, reads: resolved.reads.clone(), read_as_it_is: false, references: None };
         let key = (path.clone(), "settings-a".to_string());
         cache.put_program(&key, &entry);
         let back = stored_program(&cache, &key).expect("stored, and every file it read is unchanged");

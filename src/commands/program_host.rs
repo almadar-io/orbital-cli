@@ -483,20 +483,11 @@ pub(crate) fn resolved_program(path: &Path) -> anyhow::Result<(orbital_core::Orb
 /// The program at `path` as it reads before resolution, and every trait and orbital reference its resolution resolves,
 /// each naming the upstream declaration it resolved to inside its imported file's orbitals, held once per file
 /// (`program/read { references: true }`).
-fn referenced_program(path: &Path) -> anyhow::Result<(Value, orbital_compiler::phases::inline::ReferenceAnswer)> {
-    let mut options = orbital_compiler::CompilerOptions::from_env();
-    let session = orbital_compiler::phases::inline::InlineSession::default();
-    session.collect_references();
-    options.inline.session = Some(session.clone());
-    let mut schema = parsed(path)?;
+fn referenced_program(path: &Path) -> anyhow::Result<(Value, Option<super::dev::ResolvedReferences>)> {
+    let schema = parsed(path)?;
     let unresolved = orbital_core::value_serialize::to_canonical_value(&schema).map_err(|e| anyhow::anyhow!("Failed to serialize {}: {}", path.display(), e))?;
-    let failed = |e: orbital_compiler::CompilerError| anyhow::anyhow!("Failed to resolve {}: {}", path.display(), e);
-    orbital_compiler::phases::lazy::split_lazy_and_resolve(&mut schema, &options, Some(path)).map_err(failed)?;
-    session.take_references();
-    orbital_compiler::resolve_schema_with_path(schema, &options, Some(path)).map_err(failed)?;
-    let root = path.parent().ok_or_else(|| anyhow::anyhow!("{} has no directory", path.display()))?;
-    let root = std::fs::canonicalize(root).map_err(|e| anyhow::anyhow!("Failed to read {}: {}", root.display(), e))?;
-    Ok((unresolved, session.take_reference_answer(&root)))
+    let entry = super::dev::resolved_file_with_references(path).map_err(|e| anyhow::anyhow!("Failed to resolve {}: {e}", path.display()))?;
+    Ok((unresolved, entry.references().cloned()))
 }
 
 /// What reading the program at `path` as resolved answers (`program/read { resolve }`).
@@ -572,6 +563,7 @@ fn read_modes(inspection: &ProgramReadInspection) -> Vec<&'static str> {
     [
         ("stamp", inspection.stamp),
         ("inspect", inspection.inspect),
+        ("loaded", inspection.loaded),
         ("embeds", inspection.embeds),
         ("resolve", inspection.resolve),
         ("references", inspection.references),
@@ -839,8 +831,11 @@ fn stamp_and_validate(
 
 /// The issues of a validation report, as the `{ code, message, path?, line?, column? }` findings both hosts answer.
 /// The shell's prebuilt web client copied to `<output>/web-client` with the program's runtime files (the client-mode
-/// `packages/client/public`) laid over it: the folder `orb serve` serves.
-fn copy_web_client(built: Option<&Path>, output: &Path) -> Result<PathBuf, SubstrateFailure> {
+/// `packages/client/public`) laid over it: the folder `orb serve` serves, its pages naming the shell at the site root. With a
+/// `shell_origin` (where shell builds are published), the shell's folders go to `<output>/web-shell/<build>/` instead, the
+/// build named by their content, and only its top-level files are written beside the runtime files, each page naming
+/// `<origin>/<build>/`: the page loads the shell from there and fetches `client.json` and the program from its own origin.
+fn copy_web_client(built: Option<&Path>, output: &Path, shell_origin: Option<&str>) -> Result<PathBuf, SubstrateFailure> {
     let built = built.ok_or_else(|| {
         failure("program/eval: the typescript shell ships no prebuilt web client: run `orb update` (in a shell checkout, build it with `node tooling/scripts/build-web-client.mjs`)")
     })?;
@@ -860,16 +855,107 @@ fn copy_web_client(built: Option<&Path>, output: &Path) -> Result<PathBuf, Subst
         }
         Ok(())
     }
+    fn lay_out(from: &Path, to: &Path, origin: Option<&str>, shell_dir: Option<&Path>) -> Result<(), String> {
+        std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(from).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                copy(&entry.path(), &shell_dir.unwrap_or(to).join(&name)).map_err(|e| e.to_string())?;
+            } else if entry.path().extension().is_some_and(|ext| ext == "html") {
+                let html = std::fs::read_to_string(entry.path()).map_err(|e| format!("{}: {e}", entry.path().display()))?;
+                let html = match origin {
+                    Some(origin) => html_naming_shell_origin(&html, origin).map_err(|e| format!("{}: {e}", entry.path().display()))?,
+                    None => html_naming_shell_origin_unchecked(&html, "/"),
+                };
+                std::fs::write(to.join(&name), html).map_err(|e| e.to_string())?;
+            } else {
+                std::fs::copy(entry.path(), to.join(&name)).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
     let public = output.join("packages/client/public");
     if !public.join("client.json").is_file() {
         return Err(failure("program/eval: the client-mode generate wrote no client.json for the web client to read: generate with `mode: client`"));
     }
     let target = output.join("web-client");
-    let copied = (if target.exists() { std::fs::remove_dir_all(&target) } else { Ok(()) })
-        .and_then(|()| copy(built, &target))
-        .and_then(|()| copy(&public, &target));
+    let shells = output.join("web-shell");
+    let origin = shell_origin.map(shell_origin_prefix).transpose()?;
+    let clear = |dir: &Path| if dir.exists() { std::fs::remove_dir_all(dir) } else { Ok(()) };
+    let copied = clear(&target)
+        .and_then(|()| clear(&shells))
+        .map_err(|e| e.to_string())
+        .and_then(|()| match &origin {
+            Some(origin) => {
+                let build = shell_build(built)?;
+                lay_out(built, &target, Some(&format!("{origin}{build}/")), Some(&shells.join(&build)))
+            }
+            None => lay_out(built, &target, None, None),
+        })
+        .and_then(|()| copy(&public, &target).map_err(|e| e.to_string()));
     copied.map_err(|e| failure(format!("program/eval: laying out the web client in {}: {e}", target.display())))?;
     Ok(target)
+}
+
+/// A shell build's name: the first 16 hex digits of the SHA-256 of every file under its folders (path, length, bytes, in
+/// path order). Its top-level files are each app's own, so they do not name it.
+fn shell_build(built: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    fn files(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = format!("{rel}{}", entry.file_name().to_string_lossy());
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                files(&entry.path(), &format!("{name}/"), out)?;
+            } else if !rel.is_empty() {
+                out.push((name, entry.path()));
+            }
+        }
+        Ok(())
+    }
+    let mut all = Vec::new();
+    files(built, "", &mut all)?;
+    all.sort();
+    let mut hash = Sha256::new();
+    for (name, path) in all {
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(&bytes);
+    }
+    Ok(hash.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect())
+}
+
+/// Where shell builds are published, as `<origin>/`: an absolute http(s) URL.
+fn shell_origin_prefix(origin: &str) -> Result<String, SubstrateFailure> {
+    let rest = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"));
+    match rest {
+        Some(rest) if !rest.is_empty() && !rest.starts_with('/') && !origin.contains(['?', '#']) => {
+            Ok(if origin.ends_with('/') { origin.to_string() } else { format!("{origin}/") })
+        }
+        _ => Err(failure(format!("program/eval: `shellOrigin` is where shell builds are published, an absolute http(s) URL, not {origin:?}"))),
+    }
+}
+
+/// A built shell page with every `./` asset reference naming `origin`. A page built for the site root (`/assets/…`) cannot
+/// be served from another origin, so it is refused: build the shell with `--base ./`.
+fn html_naming_shell_origin(html: &str, origin: &str) -> Result<String, String> {
+    for attribute in ["src", "href"] {
+        let mut rest = html;
+        while let Some(at) = rest.find(&format!("{attribute}=\"/")) {
+            rest = &rest[at + attribute.len() + 2..];
+            if !rest.starts_with("//") {
+                return Err(format!("it names a root-absolute {attribute} ({}): the shell was not built with `--base ./`, so it cannot be served from another origin", rest.split('"').next().unwrap_or_default()));
+            }
+        }
+    }
+    Ok(html_naming_shell_origin_unchecked(html, origin))
+}
+
+fn html_naming_shell_origin_unchecked(html: &str, origin: &str) -> String {
+    html.replace("src=\"./", &format!("src=\"{origin}")).replace("href=\"./", &format!("href=\"{origin}"))
 }
 
 /// `webClient` is the copied prebuilt web client, null when the generate asked for none.
@@ -889,6 +975,7 @@ struct GenerateArgs {
     emit_orb: Option<PathBuf>,
     source: Option<PathBuf>,
     web_client: bool,
+    shell_origin: Option<String>,
 }
 
 fn generate_args(options: &serde_json::Value) -> Result<GenerateArgs, SubstrateFailure> {
@@ -900,10 +987,14 @@ fn generate_args(options: &serde_json::Value) -> Result<GenerateArgs, SubstrateF
         "generate",
         &[
             "path", "output", "shell", "mode", "frontend", "backend", "backendUrl", "renderer", "patterns", "devLogs", "host",
-            "emitOrb", "webClient", "source",
+            "emitOrb", "webClient", "shellOrigin", "source",
         ],
     )?;
     let web_client = g.flag("webClient")?;
+    let shell_origin = g.text("shellOrigin")?;
+    if shell_origin.is_some() && !web_client {
+        return Err(failure(format!("{op}: `generate` takes `shellOrigin` only with `webClient`")));
+    }
     let source = match g.path("source")? {
         Some(source) if !source.is_absolute() => {
             return Err(failure(format!("{op}: `generate` needs an absolute `source`, not {}", source.display())))
@@ -925,6 +1016,7 @@ fn generate_args(options: &serde_json::Value) -> Result<GenerateArgs, SubstrateF
         emit_orb: g.path("emitOrb")?,
         source,
         web_client,
+        shell_origin,
     })
 }
 
@@ -953,7 +1045,7 @@ fn generate_in_process(options: &serde_json::Value) -> Result<serde_json::Value,
     .map_err(|e| failure(format!("{op}: {e}")))?;
     let web_client = if a.web_client {
         let shell_program = crate::utils::shell_programs::locate(a.shell.program()).map_err(|e| failure(format!("{op}: {e}")))?;
-        Some(copy_web_client(shell_program.description.web_client.as_deref(), &a.output)?)
+        Some(copy_web_client(shell_program.description.web_client.as_deref(), &a.output, a.shell_origin.as_deref())?)
     } else {
         None
     };
@@ -1212,6 +1304,10 @@ impl ProgramHost {
     /// `program/validate { report: true, path, final?, denyWarnings?, findings? }`: the report `orb validate --json` prints
     /// for the file at the absolute `path` (lowering, types, every validator finding with its source position); each of
     /// `findings` (a std lint's) joins the errors or warnings by its severity, positioned the same way.
+    /// With `catalogs: true` (and no `final`, `patterns`, `services` or `findings`) the report holds the program's
+    /// `ORB_I18N_*` catalog findings alone, as the full report carries them: the check for a change to catalogs only.
+    /// With `prepare: true` (and no `findings`) it answers the report without lint findings and holds the work up to
+    /// them for the program's next report, which places the lint's `findings` in it: run beside the lint.
     fn validation_report(options: &serde_json::Value) -> Result<Value, SubstrateFailure> {
         let op = "program/validate";
         let path = options
@@ -1226,9 +1322,16 @@ impl ProgramHost {
             Some(_) => Err(failure(format!("{op}: `{key}` must be a boolean"))),
         };
         for key in options.as_object().into_iter().flat_map(|o| o.keys()) {
-            if !["report", "path", "final", "denyWarnings", "patterns", "services", "findings"].contains(&key.as_str()) {
+            if !["report", "path", "final", "denyWarnings", "patterns", "services", "findings", "catalogs", "prepare"].contains(&key.as_str()) {
                 return Err(failure(format!("{op}: unsupported option \"{key}\" with `report`")));
             }
+        }
+        if flag("catalogs")? {
+            if let Some(other) = ["final", "patterns", "services", "findings"].into_iter().find(|key| !matches!(options.get(*key), None | Some(serde_json::Value::Null))) {
+                return Err(failure(format!("{op}: `catalogs` answers the catalog findings alone and takes no `{other}`")));
+            }
+            let report = crate::utils::validation::catalog_validation_report(path, flag("denyWarnings")?).map_err(|e| failure(format!("{op}: {e}")))?;
+            return serialized(&report);
         }
         let file = |key: &str| match options.get(key) {
             None | Some(serde_json::Value::Null) => Ok(None),
@@ -1243,6 +1346,14 @@ impl ProgramHost {
         };
         if flag("final")? {
             return Err(failure(format!("{op}: `final` is retired from the compiler (its checks were archived with the validators); pass a std lint's results as `findings`")));
+        }
+        if flag("prepare")? {
+            if flag("catalogs")? || !findings.is_empty() {
+                return Err(failure(format!("{op}: `prepare` holds the report the lint's `findings` complete and takes neither them nor `catalogs`")));
+            }
+            let report = crate::utils::validation::prepared_validation_report(path, patterns.as_deref(), services.as_deref(), flag("denyWarnings")?)
+                .map_err(|e| failure(format!("{op}: {e}")))?;
+            return serialized(&report);
         }
         let report = crate::utils::validation::validation_report(
             path,
@@ -1324,8 +1435,10 @@ impl ProgramHost {
         let path = absolute_path("program/read", inspection.path.as_deref(), "references")?;
         let (program, answer) = referenced_program(&path)
             .map_err(|e| failure(format!("program/read: {e}")))?;
-        let files = orbital_core::value_serialize::to_value(&answer.files).map_err(|e| failure(e.to_string()))?;
-        let references = orbital_core::value_serialize::to_value(&answer.references).map_err(|e| failure(e.to_string()))?;
+        let (files, references) = match answer {
+            Some(answer) => (answer.files, answer.references),
+            None => (Value::object(orbital_core::ValueMap::default()), Value::array(Vec::new())),
+        };
         Ok(Value::object(orbital_core::ValueMap::from_iter([
             ("program".into(), program),
             ("files".into(), files),
@@ -2239,13 +2352,16 @@ impl ProgramHost {
                 let modes = read_modes(&inspection);
                 match args.first() {
                     Some(Value::String(_)) if modes.len() > 1 => Err(failure(format!(
-                        "program/read: unsupported option \"{}\" with `{}`: one of inspect, embeds, resolve, stamp, references, findings per call",
+                        "program/read: unsupported option \"{}\" with `{}`: one of inspect, loaded, embeds, resolve, stamp, references, findings per call",
                         modes[1],
                         modes[0]
                     ))),
                     Some(Value::String(text)) if inspection.inspect == Some(true) => {
                         let options = to_json(&args[1]);
                         super::program_inspect::inspect(text, &options).and_then(from_json)
+                    }
+                    Some(Value::String(text)) if inspection.loaded == Some(true) => {
+                        super::program_inspect::loaded(text, &to_json(&args[1])).and_then(from_json)
                     }
                     Some(Value::String(text)) if inspection.embeds == Some(true) => {
                         let embeds = orbital_lolo::embeds::inline_embeds(text)
@@ -3112,6 +3228,44 @@ orbital O {
     }
 
     #[test]
+    fn read_with_references_after_a_resolve_answers_from_that_resolution() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("atom.orb"), REFERENCED_ATOM).unwrap();
+        let file = dir.path().join("consumer.orb");
+        std::fs::write(&file, REFERENCED_CONSUMER).unwrap();
+        let resolve = from_json(serde_json::json!({ "resolve": true, "text": false, "path": file.display().to_string() })).unwrap();
+        ProgramHost.run("program/read", &[Value::String(String::new().into()), resolve]).expect("resolves");
+        let held = super::super::dev::resolved_file(&file).expect("held");
+        let options = from_json(serde_json::json!({ "references": true, "path": file.display().to_string() })).unwrap();
+        let answer = json(&ProgramHost.run("program/read", &[Value::String(String::new().into()), options]).expect("answers"));
+        let serving = orbital_core::runtime::memory_release::serving();
+        assert_eq!(held.references().is_some(), !serving, "a server holds no references; any other process holds them with the resolution");
+        assert_eq!(std::sync::Arc::ptr_eq(&held, &super::super::dev::resolved_file(&file).expect("held")), !serving, "no second resolution unless serving");
+        assert_eq!(answer["references"].as_array().expect("a list").len(), 2, "{answer}");
+        std::fs::write(dir.path().join("atom.orb"), REFERENCED_ATOM.replace("Widget", "Gadget")).unwrap();
+        let options = from_json(serde_json::json!({ "references": true, "path": file.display().to_string() })).unwrap();
+        let changed = ProgramHost.run("program/read", &[Value::String(String::new().into()), options]).map(|v| json(&v));
+        assert!(changed.is_err(), "control: an import that changed is resolved again, and its trait is gone: {changed:?}");
+    }
+
+    #[test]
+    fn read_with_references_answers_none_of_the_references_a_lazy_behavior_resolves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("atom.orb"), REFERENCED_ATOM).unwrap();
+        std::fs::write(dir.path().join("page.orb"), REFERENCED_CONSUMER.replace("\"consumer\"", "\"page\"")).unwrap();
+        let site = r#"{ "name": "site", "version": "1.0.0", "orbitals": [ { "name": "Home",
+          "uses": [ { "from": "./page.orb", "as": "Late", "lazy": true } ],
+          "entity": { "name": "HomeState", "persistence": "runtime", "fields": [ { "name": "id", "type": "string", "required": true } ] },
+          "traits": [], "pages": [] } ] }"#;
+        let file = dir.path().join("site.orb");
+        std::fs::write(&file, site).unwrap();
+        let options = from_json(serde_json::json!({ "references": true, "path": file.display().to_string() })).unwrap();
+        let answer = json(&ProgramHost.run("program/read", &[Value::String(String::new().into()), options]).expect("answers"));
+        let references = answer["references"].as_array().expect("a list");
+        assert!(references.iter().all(|r| r["alias"] != "Up"), "the lazy page's own reference is not the site's: {answer}");
+    }
+
+    #[test]
     fn control_read_with_references_refuses_a_relative_path_an_unknown_option_and_a_second_mode() {
         let read = |options: serde_json::Value| {
             ProgramHost
@@ -3121,7 +3275,7 @@ orbital O {
         };
         assert!(read(serde_json::json!({ "references": true, "path": "note.orb" })).contains("absolute `path`"));
         assert!(read(serde_json::json!({ "references": true, "path": "/x/note.orb", "bogus": true })).contains("unsupported option \"bogus\""));
-        assert!(read(serde_json::json!({ "references": true, "stamp": true, "path": "/x/note.orb" })).contains("one of inspect, embeds, resolve, stamp, references, findings per call"));
+        assert!(read(serde_json::json!({ "references": true, "stamp": true, "path": "/x/note.orb" })).contains("one of inspect, loaded, embeds, resolve, stamp, references, findings per call"));
         assert!(read(serde_json::json!({ "references": true, "path": "/nowhere/note.orb" })).contains("Failed to read"));
     }
 
@@ -3248,7 +3402,7 @@ orbital O {
         std::fs::create_dir_all(out.path().join("packages/client/public")).unwrap();
         std::fs::write(out.path().join("packages/client/public/client.json"), "{}").unwrap();
         std::fs::write(out.path().join("packages/client/public/program.client.orb"), "{\"name\":\"app\"}").unwrap();
-        let copied = copy_web_client(Some(&built), out.path()).expect("copies");
+        let copied = copy_web_client(Some(&built), out.path(), None).expect("copies");
         assert_eq!(copied, out.path().join("web-client"));
         assert_eq!(std::fs::read_to_string(copied.join("index.html")).unwrap(), "<html></html>");
         assert_eq!(std::fs::read_to_string(copied.join("assets/fonts/a.woff2")).unwrap(), "font");
@@ -3257,6 +3411,111 @@ orbital O {
         let answer = generate_answer(&report, Some(&copied));
         assert_eq!(answer["webClient"], copied.display().to_string());
         assert!(generate_answer(&report, None).get("webClient").is_some_and(serde_json::Value::is_null));
+    }
+
+    fn built_shell_and_runtime(html: &str) -> (tempfile::TempDir, std::path::PathBuf, tempfile::TempDir) {
+        let shell = tempfile::tempdir().expect("tempdir");
+        let built = shell.path().join("almadar-web-client");
+        std::fs::create_dir_all(built.join("assets")).unwrap();
+        std::fs::write(built.join("index.html"), html).unwrap();
+        std::fs::write(built.join("native-sign-in.html"), "<script type=\"module\" src=\"./assets/nativeSignIn.js\"></script>").unwrap();
+        std::fs::write(built.join("orbital-push-sw.js"), "sw").unwrap();
+        std::fs::write(built.join("assets/main.js"), "main").unwrap();
+        std::fs::write(built.join("assets/kernel.wasm"), "wasm").unwrap();
+        let out = tempfile::tempdir().expect("tempdir");
+        let public = out.path().join("packages/client/public");
+        std::fs::create_dir_all(public.join("assets")).unwrap();
+        std::fs::write(public.join("client.json"), "{}").unwrap();
+        std::fs::write(public.join("themes.css"), "css").unwrap();
+        std::fs::write(public.join("assets/program.abc.orb"), "{}").unwrap();
+        (shell, built, out)
+    }
+
+    #[test]
+    fn a_shell_origin_writes_the_runtime_files_and_pages_naming_the_shell_build_beside_it() {
+        let (_shell, built, out) = built_shell_and_runtime(
+            "<script type=\"module\" crossorigin src=\"./assets/main.js\"></script><link rel=\"stylesheet\" href=\"./assets/main.css\">",
+        );
+        let target = copy_web_client(Some(&built), out.path(), Some("https://shell.almadar.io")).expect("lays out");
+        let builds: Vec<String> =
+            std::fs::read_dir(out.path().join("web-shell")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(builds.len(), 1, "{builds:?}");
+        let build = &builds[0];
+        assert_eq!(build.len(), 16, "{build}");
+        assert_eq!(
+            std::fs::read_to_string(target.join("index.html")).unwrap(),
+            format!("<script type=\"module\" crossorigin src=\"https://shell.almadar.io/{build}/assets/main.js\"></script><link rel=\"stylesheet\" href=\"https://shell.almadar.io/{build}/assets/main.css\">")
+        );
+        assert!(std::fs::read_to_string(target.join("native-sign-in.html")).unwrap().contains(&format!("src=\"https://shell.almadar.io/{build}/assets/nativeSignIn.js\"")));
+        assert_eq!(std::fs::read_to_string(target.join("orbital-push-sw.js")).unwrap(), "sw");
+        for runtime in ["client.json", "themes.css", "assets/program.abc.orb"] {
+            assert!(target.join(runtime).is_file(), "{runtime}");
+        }
+        assert!(!target.join("assets/main.js").exists());
+        assert!(!target.join("assets/kernel.wasm").exists());
+        let shell = out.path().join("web-shell").join(build);
+        assert_eq!(std::fs::read_to_string(shell.join("assets/main.js")).unwrap(), "main");
+        assert_eq!(std::fs::read_to_string(shell.join("assets/kernel.wasm")).unwrap(), "wasm");
+        assert!(!shell.join("index.html").exists() && !shell.join("orbital-push-sw.js").exists());
+    }
+
+    #[test]
+    fn the_shell_build_is_named_by_its_content() {
+        let html = "<script type=\"module\" src=\"./assets/main.js\"></script>";
+        let build_of = |built: &Path, out: &Path| {
+            copy_web_client(Some(built), out, Some("https://shell.almadar.io/")).expect("lays out");
+            let mut names: Vec<String> =
+                std::fs::read_dir(out.join("web-shell")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            assert_eq!(names.len(), 1, "an earlier build's folder stays: {names:?}");
+            names.remove(0)
+        };
+        let (_shell, built, out) = built_shell_and_runtime(html);
+        let first = build_of(&built, out.path());
+        assert_eq!(build_of(&built, out.path()), first, "the same shell names the same build");
+        std::fs::write(built.join("index.html"), "<script type=\"module\" src=\"./assets/main.js\" data-x></script>").unwrap();
+        assert_eq!(build_of(&built, out.path()), first, "control: a page is the app's, not the build's");
+        std::fs::write(built.join("assets/kernel.wasm"), "wasm2").unwrap();
+        assert_ne!(build_of(&built, out.path()), first, "a changed asset is another build");
+    }
+
+    #[test]
+    fn without_a_shell_origin_the_shell_is_copied_and_its_pages_name_the_site_root() {
+        let (_shell, built, out) = built_shell_and_runtime("<script type=\"module\" src=\"./assets/main.js\"></script>");
+        let target = copy_web_client(Some(&built), out.path(), None).expect("copies");
+        assert_eq!(std::fs::read_to_string(target.join("index.html")).unwrap(), "<script type=\"module\" src=\"/assets/main.js\"></script>");
+        assert!(std::fs::read_to_string(target.join("native-sign-in.html")).unwrap().contains("src=\"/assets/nativeSignIn.js\""));
+        assert_eq!(std::fs::read_to_string(target.join("assets/main.js")).unwrap(), "main");
+        assert_eq!(std::fs::read_to_string(target.join("assets/kernel.wasm")).unwrap(), "wasm");
+        assert!(target.join("client.json").is_file());
+        assert!(!out.path().join("web-shell").exists());
+    }
+
+    #[test]
+    fn control_without_a_shell_origin_a_shell_built_for_the_site_root_is_copied_as_it_is() {
+        let html = "<script type=\"module\" src=\"/assets/main.js\"></script>";
+        let (_shell, built, out) = built_shell_and_runtime(html);
+        let target = copy_web_client(Some(&built), out.path(), None).expect("copies");
+        assert_eq!(std::fs::read_to_string(target.join("index.html")).unwrap(), html);
+    }
+
+    #[test]
+    fn control_a_shell_origin_refuses_a_shell_built_for_the_site_root_and_an_origin_that_is_not_a_url() {
+        let (_shell, built, out) = built_shell_and_runtime("<script type=\"module\" src=\"/assets/main.js\"></script>");
+        let root_built = copy_web_client(Some(&built), out.path(), Some("https://shell.almadar.io")).unwrap_err().message;
+        assert!(root_built.contains("--base ./"), "{root_built}");
+        let (_shell, built, out) = built_shell_and_runtime("<script type=\"module\" src=\"./assets/main.js\"></script>");
+        for origin in ["shell.almadar.io", "https://", "ftp://shell.almadar.io", "https://shell.almadar.io/?x=1"] {
+            let refused = copy_web_client(Some(&built), out.path(), Some(origin)).unwrap_err().message;
+            assert!(refused.contains("absolute http(s) URL"), "{origin}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_shell_origin_without_the_web_client_is_refused() {
+        let refusal = generate_with(serde_json::json!({ "generate": { "path": "/n.lolo", "output": "/o", "shell": "typescript", "shellOrigin": "https://shell.almadar.io" } }))
+            .unwrap_err()
+            .message;
+        assert!(refusal.contains("only with `webClient`"), "{refusal}");
     }
 
     #[test]
@@ -3271,25 +3530,25 @@ orbital O {
         std::fs::write(out.path().join("packages/client/public/client.json"), "{}").unwrap();
         std::fs::create_dir_all(out.path().join("web-client/assets")).unwrap();
         std::fs::write(out.path().join("web-client/assets/app-old.js"), "old").unwrap();
-        let copied = copy_web_client(Some(&built), out.path()).expect("copies");
+        let copied = copy_web_client(Some(&built), out.path(), None).expect("copies");
         assert!(!copied.join("assets/app-old.js").exists(), "a hashed asset of an earlier build stays");
         assert_eq!(std::fs::read_to_string(copied.join("assets/app-new.js")).unwrap(), "new");
-        let again = copy_web_client(Some(&built), out.path()).expect("copies again");
+        let again = copy_web_client(Some(&built), out.path(), None).expect("copies again");
         assert_eq!(std::fs::read_to_string(again.join("assets/app-new.js")).unwrap(), "new");
     }
 
     #[test]
     fn control_no_built_client_or_no_client_mode_files_is_refused() {
         let out = tempfile::tempdir().expect("tempdir");
-        let none = copy_web_client(None, out.path()).unwrap_err().message;
+        let none = copy_web_client(None, out.path(), None).unwrap_err().message;
         assert!(none.contains("ships no prebuilt web client"), "{none}");
         let shell = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(shell.path().join("assets")).unwrap();
-        let unbuilt = copy_web_client(Some(shell.path()), out.path()).unwrap_err().message;
+        let unbuilt = copy_web_client(Some(shell.path()), out.path(), None).unwrap_err().message;
         assert!(unbuilt.contains("holds no index.html"), "{unbuilt}");
         assert!(!out.path().join("web-client").exists());
         std::fs::write(shell.path().join("index.html"), "<html></html>").unwrap();
-        let unprojected = copy_web_client(Some(shell.path()), out.path()).unwrap_err().message;
+        let unprojected = copy_web_client(Some(shell.path()), out.path(), None).unwrap_err().message;
         assert!(unprojected.contains("wrote no client.json"), "{unprojected}");
     }
 
@@ -3494,6 +3753,86 @@ orbital O {
         let path = dir.path().join("x.lolo").display().to_string();
         let unknown = from_json(serde_json::json!({ "report": true, "path": path, "prior": {} })).unwrap();
         assert!(ProgramHost.run("program/validate", &[Value::Null, unknown]).unwrap_err().message.contains("unsupported option"));
+    }
+
+    #[test]
+    fn validate_with_catalogs_answers_the_catalog_findings_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("locales/en")).unwrap();
+        let file = dir.path().join("probe.orb");
+        std::fs::write(
+            &file,
+            serde_json::json!({ "name": "probe", "version": "1.0.0", "locales": ["en"], "orbitals": [{ "name": "Probe",
+                "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string", "required": true }] },
+                "traits": [{ "name": "Counter", "linkedEntity": "Item", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "GO" }],
+                  "transitions": [{ "from": "idle", "to": "nowhere", "event": "GO", "effects": [["render-ui", "main", { "type": "alert", "title": ["i18n/t", "probe:hello"] }]] }] } }] }] })
+            .to_string(),
+        )
+        .unwrap();
+        let path = file.display().to_string();
+        let codes = |options: serde_json::Value| {
+            let report = json(&ProgramHost.run("program/validate", &[Value::Null, from_json(options).unwrap()]).expect("reports"));
+            report["errors"].as_array().into_iter().flatten().map(|e| e["code"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(codes(serde_json::json!({ "report": true, "path": path, "catalogs": true })), vec!["ORB_I18N_KEY_MISSING".to_string()]);
+        std::fs::write(dir.path().join("locales/en/probe.json"), r#"{"hello":"Hi"}"#).unwrap();
+        assert!(codes(serde_json::json!({ "report": true, "path": path, "catalogs": true })).is_empty(), "control: the catalog holds the key");
+        assert!(!codes(serde_json::json!({ "report": true, "path": path, "catalogs": false })).is_empty(), "control: the full report sees the unknown state");
+        let mixed = from_json(serde_json::json!({ "report": true, "path": path, "catalogs": true, "findings": [] })).unwrap();
+        assert!(ProgramHost.run("program/validate", &[Value::Null, mixed]).unwrap_err().message.contains("takes no `findings`"));
+    }
+
+    fn prepare_probe(dir: &Path, to: &str) -> String {
+        let file = dir.join("probe.orb");
+        std::fs::write(
+            &file,
+            serde_json::json!({ "name": "probe", "version": "1.0.0", "orbitals": [{ "name": "Probe",
+                "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string", "required": true }] },
+                "traits": [{ "name": "Counter", "linkedEntity": "Item", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "GO" }],
+                  "transitions": [{ "from": "idle", "to": to, "event": "GO", "effects": [] }] } }] }] })
+            .to_string(),
+        )
+        .unwrap();
+        file.display().to_string()
+    }
+
+    fn validated(options: serde_json::Value) -> serde_json::Value {
+        json(&ProgramHost.run("program/validate", &[Value::Null, from_json(options).unwrap()]).expect("reports"))
+    }
+
+    #[test]
+    fn a_prepared_report_completed_with_the_lint_findings_is_the_report_validated_with_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let findings = serde_json::json!([{ "code": "LINT_X", "path": "orbitals[0]", "message": "m", "suggestion": "", "severity": "warning" },
+            { "code": "LINT_Y", "path": "orbitals[0]", "message": "m", "suggestion": "", "severity": "error" }]);
+        for to in ["idle", "nowhere"] {
+            let path = prepare_probe(dir.path(), to);
+            let plain = validated(serde_json::json!({ "report": true, "path": path, "findings": findings }));
+            let alone = validated(serde_json::json!({ "report": true, "path": path, "prepare": true }));
+            assert_eq!(alone, validated(serde_json::json!({ "report": true, "path": path })), "{to}: prepare answers the report without findings");
+            validated(serde_json::json!({ "report": true, "path": path, "prepare": true }));
+            assert_eq!(validated(serde_json::json!({ "report": true, "path": path, "findings": findings })), plain, "{to}");
+        }
+    }
+
+    #[test]
+    fn control_a_program_changed_after_its_prepare_is_validated_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = prepare_probe(dir.path(), "idle");
+        let clean = validated(serde_json::json!({ "report": true, "path": path, "prepare": true }));
+        assert!(clean["errors"].is_null(), "{clean}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        prepare_probe(dir.path(), "nowhere");
+        let after = validated(serde_json::json!({ "report": true, "path": path, "findings": [] }));
+        assert!(!after["errors"].as_array().expect("errors").is_empty(), "the edit is seen: {after}");
+    }
+
+    #[test]
+    fn edge_a_prepare_takes_no_findings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = prepare_probe(dir.path(), "idle");
+        let options = from_json(serde_json::json!({ "report": true, "path": path, "prepare": true, "findings": [{ "code": "X", "path": "", "message": "m", "severity": "error" }] })).unwrap();
+        assert!(ProgramHost.run("program/validate", &[Value::Null, options]).unwrap_err().message.contains("`prepare`"));
     }
 
     fn print_with(options: serde_json::Value) -> Result<Value, SubstrateFailure> {
