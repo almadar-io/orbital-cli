@@ -1262,10 +1262,11 @@ orbital ListenerOrbital {
             serde_json::to_string(&runtime.trace()).unwrap()
         );
         let port = bound_port(&runtime);
-        let (stop, stopped) = std::sync::mpsc::channel();
+        let stop = orbital_shell_rust::host::run::Stop::default();
         let held = std::thread::spawn({
             let runtime = runtime.clone();
-            move || hold(&runtime, &stopped)
+            let stop = stop.clone();
+            move || hold(&runtime, &stop)
         });
         let _conn =
             std::net::TcpStream::connect(("127.0.0.1", port)).expect("the listener accepts");
@@ -1282,7 +1283,7 @@ orbital ListenerOrbital {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(!held.is_finished(), "an open listener keeps the run alive");
-        stop.send(()).unwrap();
+        stop.stop();
         assert_eq!(held.join().unwrap(), RunEnd::Stopped);
         assert!(
             runtime.open_calls().is_empty(),
@@ -1298,8 +1299,7 @@ orbital ListenerOrbital {
     fn control_run_body() {
         let program = run_fixture("idle", ECHO);
         let runtime = boot_run(&program, false).unwrap();
-        let (_stop, stopped) = std::sync::mpsc::channel();
-        assert_eq!(hold(&runtime, &stopped), RunEnd::Idle);
+        assert_eq!(hold(&runtime, &orbital_shell_rust::host::run::Stop::default()), RunEnd::Idle);
     }
 
     /// `relay: false` is G-ORB-472: `SplitCli` handles `cli-split` while only `SplitEngine` emits its answer.

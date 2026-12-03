@@ -1218,20 +1218,15 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
 
 /// A live step waits for its open keyed calls to end; with `settleMs`, one still open after it is cancelled.
 fn settle_open_calls(host: &orbital_shell_rust::host::Host, settle_ms: Option<f64>) {
-    let (stop, stopped) = std::sync::mpsc::channel::<()>();
-    match settle_ms {
-        Some(ms) => {
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(ms.max(0.0) as u64));
-                let _ = stop.send(());
-            });
-            orbital_shell_rust::host::run::hold(host, &stopped);
-        }
-        None => {
-            orbital_shell_rust::host::run::hold(host, &stopped);
-            drop(stop);
-        }
+    let stop = orbital_shell_rust::host::run::Stop::default();
+    if let Some(ms) = settle_ms {
+        let timer = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms.max(0.0) as u64));
+            timer.stop();
+        });
     }
+    orbital_shell_rust::host::run::hold(host, &stop);
 }
 
 fn issues(report: &serde_json::Value, key: &str) -> Vec<serde_json::Value> {
