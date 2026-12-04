@@ -1291,6 +1291,23 @@ orbital ListenerOrbital {
         );
     }
 
+    /// P-058 step 11 W13: a stop set to come after a while ends a held listener at that instant, from the hold's own sleep,
+    /// with no thread of the host's sleeping to stop it (`settleMs`).
+    #[test]
+    fn run_holds_a_listening_program_until_its_stop_comes_by_itself() {
+        bounded(run_until_stop_comes_body);
+    }
+
+    fn run_until_stop_comes_body() {
+        let program = run_fixture("listener", LISTENER);
+        let runtime = boot_run(&program, true).unwrap();
+        let started = std::time::Instant::now();
+        let stop = orbital_shell_rust::host::run::Stop::after(std::time::Duration::from_millis(200));
+        assert_eq!(hold(&runtime, &stop), RunEnd::Stopped);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(200), "the hold ended before its stop came");
+        assert!(runtime.open_calls().is_empty(), "the stop cancels the open stream");
+    }
+
     #[test]
     fn control_run_of_a_program_with_no_stream_ends_after_init() {
         bounded(control_run_body);

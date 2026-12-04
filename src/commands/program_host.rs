@@ -1218,14 +1218,10 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
 
 /// A live step waits for its open keyed calls to end; with `settleMs`, one still open after it is cancelled.
 fn settle_open_calls(host: &orbital_shell_rust::host::Host, settle_ms: Option<f64>) {
-    let stop = orbital_shell_rust::host::run::Stop::default();
-    if let Some(ms) = settle_ms {
-        let timer = stop.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(ms.max(0.0) as u64));
-            timer.stop();
-        });
-    }
+    let stop = match settle_ms {
+        Some(ms) => orbital_shell_rust::host::run::Stop::after(std::time::Duration::from_millis(ms.max(0.0) as u64)),
+        None => orbital_shell_rust::host::run::Stop::default(),
+    };
     orbital_shell_rust::host::run::hold(host, &stop);
 }
 
@@ -2062,6 +2058,9 @@ impl ProgramHost {
                     "{op}: a request's identity must be an identity object or null"
                 )));
             }
+            if r.get("client").is_some_and(|c| !c.is_boolean() && !c.is_null()) {
+                return Err(failure(format!("{op}: a request's client must be true or false")));
+            }
             if r.get("settleMs").is_some_and(|n| !n.is_number()) {
                 return Err(failure(format!(
                     "{op}: a request's settleMs must be a number of milliseconds"
@@ -2094,7 +2093,7 @@ impl ProgramHost {
                 "event": field("event").unwrap_or(serde_json::Value::Null),
                 "payload": field("payload").unwrap_or(serde_json::json!({})),
             });
-            for key in ["from", "entity", "config", "now", "settleMs", "identity", "session", "credentials", "answers"] {
+            for key in ["from", "entity", "config", "now", "settleMs", "identity", "session", "credentials", "answers", "client"] {
                 if let Some(v) = field(key) {
                     step[key] = v;
                 }
@@ -4609,6 +4608,37 @@ orbital O {
         assert_eq!(r["outcomes"][1]["effects"][0]["type"], "os/getenv", "the cascaded arm reports its own effect: {r}");
         assert_eq!(r["outcomes"][0]["effects"], r["effects"], "control: the requested trait's entry carries the top-level effects");
         assert_eq!(r["effects"].as_array().map(Vec::len), Some(1), "the top-level effects stay the requested arm's only: {r}");
+    }
+
+    fn client_reach_program() -> Value {
+        from_json(serde_json::json!({ "name": "Reach", "orbitals": [{ "name": "Ui",
+            "entity": { "name": "Obj", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "went", "type": "string" }] },
+            "traits": [
+                { "name": "Panel", "linkedEntity": "Obj", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "button", "label": "Go", "action": "GO" }]] },
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": [["set", "@entity.went", "go"]] }] } },
+                { "name": "Signer", "linkedEntity": "Obj", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "SIGN", "effects": [["set", "@entity.went", "signed"]] }] } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Panel" }] }, { "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Signer" }] }]
+        }] }))
+        .unwrap()
+    }
+
+    // G-CROSS-959: `orb verify-walk --client` plays each row as an outside client through program/step.
+    #[test]
+    fn a_step_request_played_as_a_client_is_refused_an_event_no_client_can_send() {
+        let requests = from_json(serde_json::json!([{ "orbital": "Ui", "trait": "Signer", "from": "idle", "event": "SIGN", "payload": {}, "client": true }])).unwrap();
+        let played = json(&ProgramHost.run("program/step", &[client_reach_program(), requests]).expect("steps"));
+        let r = &played[0]["result"];
+        assert_eq!(r["transitionFired"], false, "{r}");
+        assert!(r["failure"].as_str().is_some_and(|f| f.starts_with("not-client-sendable: ")), "{r}");
+    }
+
+    #[test]
+    fn control_a_step_request_played_as_a_client_plays_a_control_event() {
+        let requests = from_json(serde_json::json!([{ "orbital": "Ui", "trait": "Panel", "from": "idle", "event": "GO", "payload": {}, "client": true }])).unwrap();
+        let played = json(&ProgramHost.run("program/step", &[client_reach_program(), requests]).expect("steps"));
+        assert_eq!(played[0]["result"]["transitionFired"], true, "{played}");
     }
 
     #[test]
