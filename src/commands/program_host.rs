@@ -1215,15 +1215,15 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
         tracing::warn!(target: orbital_core::logging::ns::CLI, "program/step: cost was asked but this orb counts no allocations (no counting allocator), so no step carries a cost");
     }
     let _cost = cost.then(|| orbital_core::runtime::RuntimeKernel::cost_scope());
-    play_steps(kernel, &clock, &credentials, &answers, &defs, steps, live, keep_states, &mut |trait_name, event, payload, settle_ms| match &live_host {
+    play_steps(kernel, &clock, &credentials, &answers, &defs, steps, live, keep_states, &mut |trait_name, event, payload, settle_ms, session| match &live_host {
         Some((host, _files)) => {
             host.tap_completions();
-            let played = host.dispatch(None, trait_name, orbital_core::RUNTIME_SINGLETON, event, payload).map_err(|e| e.to_string());
+            let played = host.dispatch(session, trait_name, orbital_core::RUNTIME_SINGLETON, event, payload).map_err(|e| e.to_string());
             settle_open_calls(host, settle_ms);
             let completions = host.take_completions();
             played.and_then(|dispatched| orbital_core::step_replay::with_completions(dispatched, completions))
         }
-        None => replay_dispatch(kernel, &credentials, &answers, trait_name, event, payload),
+        None => replay_dispatch(kernel, &credentials, &answers, trait_name, event, payload, session),
     })
     .map_err(|refusal| anyhow::anyhow!(refusal.error))
 }
