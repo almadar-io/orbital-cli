@@ -1176,7 +1176,7 @@ orbital ListenerOrbital {
       INIT -> booting
         (os/tcp-listen "127.0.0.1" 0 { key: "listener" emit: { success: LISTENING failure: LISTEN_FAILED onMessage: ACCEPTED } })
       LISTENING -> listening
-        (emit BOUND { port: @payload.port })
+        (emit BOUND { port: @payload.value.port })
       LISTEN_FAILED -> booting
     }
 
@@ -1191,9 +1191,9 @@ orbital ListenerOrbital {
     }
 
     emits {
-      LISTENING { sock : number address : string port : number key : string }
+      LISTENING { value : { sock : number  address : string  port : number }!  key : string }
       LISTEN_FAILED { error : string kind : string }
-      ACCEPTED { sock : number peer : string }
+      ACCEPTED { value : { sock : number!  peer : string! }!  key : string }
       BOUND -> external { port : number! }
     }
   }
@@ -1262,10 +1262,11 @@ orbital ListenerOrbital {
             serde_json::to_string(&runtime.trace()).unwrap()
         );
         let port = bound_port(&runtime);
-        let (stop, stopped) = std::sync::mpsc::channel();
+        let stop = orbital_shell_rust::host::run::Stop::default();
         let held = std::thread::spawn({
             let runtime = runtime.clone();
-            move || hold(&runtime, &stopped)
+            let stop = stop.clone();
+            move || hold(&runtime, &stop)
         });
         let _conn =
             std::net::TcpStream::connect(("127.0.0.1", port)).expect("the listener accepts");
@@ -1282,12 +1283,29 @@ orbital ListenerOrbital {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(!held.is_finished(), "an open listener keeps the run alive");
-        stop.send(()).unwrap();
+        stop.stop();
         assert_eq!(held.join().unwrap(), RunEnd::Stopped);
         assert!(
             runtime.open_calls().is_empty(),
             "stopping cancels the open stream"
         );
+    }
+
+    /// P-058 step 11 W13: a stop set to come after a while ends a held listener at that instant, from the hold's own sleep,
+    /// with no thread of the host's sleeping to stop it (`settleMs`).
+    #[test]
+    fn run_holds_a_listening_program_until_its_stop_comes_by_itself() {
+        bounded(run_until_stop_comes_body);
+    }
+
+    fn run_until_stop_comes_body() {
+        let program = run_fixture("listener", LISTENER);
+        let runtime = boot_run(&program, true).unwrap();
+        let started = std::time::Instant::now();
+        let stop = orbital_shell_rust::host::run::Stop::after(std::time::Duration::from_millis(200));
+        assert_eq!(hold(&runtime, &stop), RunEnd::Stopped);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(200), "the hold ended before its stop came");
+        assert!(runtime.open_calls().is_empty(), "the stop cancels the open stream");
     }
 
     #[test]
@@ -1298,8 +1316,7 @@ orbital ListenerOrbital {
     fn control_run_body() {
         let program = run_fixture("idle", ECHO);
         let runtime = boot_run(&program, false).unwrap();
-        let (_stop, stopped) = std::sync::mpsc::channel();
-        assert_eq!(hold(&runtime, &stopped), RunEnd::Idle);
+        assert_eq!(hold(&runtime, &orbital_shell_rust::host::run::Stop::default()), RunEnd::Idle);
     }
 
     /// `relay: false` is G-ORB-472: `SplitCli` handles `cli-split` while only `SplitEngine` emits its answer.
@@ -1405,7 +1422,7 @@ orbital SplitOrbital {{
                 .replace("id : string!\n  }", "id : string!\n    n : number = 0\n  }")
                 .replace(
                     "      STARTED -> ready\n",
-                    "      STARTED -> ready\n        (set @entity.n (array/first [1] 0))\n",
+                    "      STARTED -> ready\n        (set @entity.n (time/diff \"not a date\" \"nor this\"))\n",
                 );
             let program = run_fixture("split-fail", &failing);
             let CommandAnswer { code, body: out, .. } =

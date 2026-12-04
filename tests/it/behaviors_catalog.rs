@@ -559,9 +559,9 @@ orbital Probe {
     state idle {
       INIT -> idle
         (os/getenv "ALMADAR_VECTORS_DIR" { key: "dir" emit: { success: PROBE_ENV, failure: PROBE_ENV_FAILED } })
-      PROBE_ENV -> idle when (!= (default @payload.value "") "")
+      PROBE_ENV -> idle when (!= (default @payload.value.value "") "")
         (emit VECTOR_WRITE { path: "m.vec", anchor: "env", model: "m", records: [{ text: "alpha", vector: [0.5, 0.25, -0.5, 1.0] }, { text: "beta", vector: [0.1, 0.2, 0.3, 0.4] }] })
-      PROBE_ENV -> idle when (== (default @payload.value "") "")
+      PROBE_ENV -> idle when (== (default @payload.value.value "") "")
         (emit VECTOR_WRITE { path: "m.vec", anchor: "home", model: "m", records: [{ text: "alpha", vector: [0.5, 0.25, -0.5, 1.0] }, { text: "beta", vector: [0.1, 0.2, 0.3, 0.4] }] })
       PROBE_ENV_FAILED -> idle
       VECTOR_WRITTEN -> idle
@@ -569,11 +569,11 @@ orbital Probe {
     }
     emits {
       VECTOR_WRITE -> external { path : string!  anchor : string!  model : string!  records : [{ text : string!, vector : [number]! }]! }
-      PROBE_ENV { key : string  value : string }
+      PROBE_ENV { key : string  value : { value : string }! }
       PROBE_ENV_FAILED { error : string!  kind : string }
     }
     listens {
-      PROBE_ENV { key : string  value : string }
+      PROBE_ENV { key : string  value : { value : string }! }
       PROBE_ENV_FAILED { error : string!  kind : string }
       Writer.VectorWrite.VECTOR_WRITTEN -> VECTOR_WRITTEN
       VECTOR_WRITTEN { path : string!  count : number! }
