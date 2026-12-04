@@ -369,15 +369,16 @@ pub(crate) fn resolve_vectors(
 /// keys in declaration order; nothing is written, so a program with lazy behaviors or locales is not refused.
 #[cfg(test)]
 pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Value> {
-    resolved_value_with(path, placements, false, false)
+    resolved_value_with(path, placements, false, false, false)
 }
 
 /// [`resolved_value`], with `owners`: the kernel's owners fact of the root program (`program/inputs { owners: true }`'s
 /// shape, EXEC-CONC-10), from the program registered in a kernel of its own that runs nothing: no `INIT`, no `$MOUNT`,
 /// no tick, no seed, no host ask. With `load_check`: `loadCheck: [{ program, findings }]`, the kernel's check at load
 /// (EXEC-LOAD-3) of the root program and of each lazy one, every finding a validation error (`code`, `path`, `message`,
-/// `entity?`, `field?`); nothing is registered.
-pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, load_check: bool) -> anyhow::Result<Value> {
+/// `entity?`, `field?`); nothing is registered. With `origin`: the root program's client origin table (`{ entries: [{ trait,
+/// event, origin }] }`, the table the kernel's client gate reads, G-CROSS-959), from the same registered kernel.
+pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, origin: bool, load_check: bool) -> anyhow::Result<Value> {
     use orbital_compiler::phases::lazy::resolved_value as canonical;
     use orbital_core::value_serialize::to_value;
     let (entry, lazy) = super::dev::resolved_with_lazy(path)?;
@@ -413,8 +414,14 @@ pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, l
     if let Some(placed) = placed {
         answer.insert("placements".into(), placed);
     }
-    if owners {
-        answer.insert("owners".into(), owners_fact_of(resolved.clone()).map_err(|e| anyhow::anyhow!("Failed to register {}: {e}", path.display()))?);
+    if owners || origin {
+        let kernel = registered_kernel(resolved.clone()).map_err(|e| anyhow::anyhow!("Failed to register {}: {e}", path.display()))?;
+        if owners {
+            answer.insert("owners".into(), kernel.owners_fact());
+        }
+        if origin {
+            answer.insert("origin".into(), kernel.client_origin_fact());
+        }
     }
     if let Some(checked) = checked {
         answer.insert("loadCheck".into(), checked);
@@ -424,6 +431,11 @@ pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, l
 
 /// The owners fact of `schema` as the kernel computes it, from a kernel the program is only registered in.
 pub(crate) fn owners_fact_of(schema: orbital_core::OrbitalSchema) -> Result<Value, orbital_core::runtime::KernelError> {
+    registered_kernel(schema).map(|kernel| kernel.owners_fact())
+}
+
+/// A kernel `schema` is only registered in: nothing of it runs, nothing is asked of a host.
+fn registered_kernel(schema: orbital_core::OrbitalSchema) -> Result<orbital_core::runtime::RuntimeKernel, orbital_core::runtime::KernelError> {
     use orbital_core::runtime::{EntitySource, InMemoryEntityCache, RuntimeKernel};
     let kernel = RuntimeKernel::new(
         orbital_core::RuntimeEnvironment::Server,
@@ -431,7 +443,7 @@ pub(crate) fn owners_fact_of(schema: orbital_core::OrbitalSchema) -> Result<Valu
         orbital_core::KernelConfig { load_check: orbital_core::runtime::config::LoadCheck::Off, ..orbital_core::KernelConfig::default() },
     );
     kernel.register_schema(schema)?;
-    Ok(kernel.owners_fact())
+    Ok(kernel)
 }
 
 /// Where the kernel runs each call of `programs` (the root and each lazy child) that its registry site puts on the server
@@ -1375,9 +1387,10 @@ impl ProgramHost {
         };
         let placements = answered(inspection.placements, "placements")?;
         let owners = answered(inspection.owners, "owners")?;
+        let origin = answered(inspection.origin, "origin")?;
         let load_check = answered(inspection.load_check, "loadCheck")?;
         if text_off {
-            return resolved_value_with(path, placements, owners, load_check).map_err(|e| failure(format!("program/read: {e}")));
+            return resolved_value_with(path, placements, owners, origin, load_check).map_err(|e| failure(format!("program/read: {e}")));
         }
         let with_text = inspection.text != Some(false);
         let read = resolved_read(path, output.as_deref())
@@ -2574,6 +2587,27 @@ orbital O {
         assert!(plain.get("owners").is_none(), "control: no option, no owners: {plain}");
         let refused = read(serde_json::json!({ "resolve": true, "owners": true, "path": file.display().to_string() })).unwrap_err();
         assert!(refused.message.contains("`owners` answers with `text: false`"), "{}", refused.message);
+    }
+
+    // S-W1 (G-CROSS-959): the client-oracle lint reads the gate's own origin table through the lint input's door.
+    #[test]
+    fn read_with_resolve_and_origin_answers_the_kernels_client_origin_table() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("origin.lolo");
+        let input = "emits {\n      ASK -> external { }\n    }\n    listens {\n      GO -> input { }\n    }\n  }";
+        std::fs::write(&file, OWNERS.replacen("emits {\n      ASK -> external { }\n    }\n  }", input, 1)).unwrap();
+        let read = |options: serde_json::Value| ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(options).unwrap()]);
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "origin": true, "path": file.display().to_string() })).expect("resolves"));
+        let entries = answer["origin"]["entries"].as_array().unwrap_or_else(|| panic!("origin.entries: {answer}"));
+        assert!(entries.iter().any(|e| e["trait"] == "View" && e["event"] == "GO"), "the declared input is a client's: {answer}");
+        assert!(!entries.iter().any(|e| e["trait"] == "Line"), "a row trait nobody may send to is absent: {answer}");
+        let schema = super::super::dev::resolved_file(&file).expect("resolves").schema().clone();
+        assert_eq!(answer["origin"], json(&registered_kernel(schema).expect("registers").client_origin_fact()), "the gate's own table, one shape");
+        let plain = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": file.display().to_string() })).expect("resolves"));
+        assert!(plain.get("origin").is_none(), "control: no option, no origin: {plain}");
+        let refused = read(serde_json::json!({ "resolve": true, "origin": true, "path": file.display().to_string() })).unwrap_err();
+        assert!(refused.message.contains("`origin` answers with `text: false`"), "{}", refused.message);
     }
 
     // K2 (EXEC-LOAD-3): the corpus count reads the kernel's check at load through the door the lint input already uses.
