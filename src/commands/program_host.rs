@@ -1218,7 +1218,7 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
     play_steps(kernel, &clock, &credentials, &answers, &defs, steps, live, keep_states, &mut |trait_name, event, payload, settle_ms| match &live_host {
         Some((host, _files)) => {
             host.tap_completions();
-            let played = host.dispatch(trait_name, orbital_core::RUNTIME_SINGLETON, event, payload).map_err(|e| e.to_string());
+            let played = host.dispatch(None, trait_name, orbital_core::RUNTIME_SINGLETON, event, payload).map_err(|e| e.to_string());
             settle_open_calls(host, settle_ms);
             let completions = host.take_completions();
             played.and_then(|dispatched| orbital_core::step_replay::with_completions(dispatched, completions))

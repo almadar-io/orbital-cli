@@ -88,7 +88,7 @@ orbital NoteOrbital {{
         {rename}
     }}
     listens {{
-      RENAME {{ name: string }}
+      RENAME {{ name: string! }}
     }}
   }}
   page "/note" -> NoteView

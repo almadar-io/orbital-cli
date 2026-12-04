@@ -1272,7 +1272,7 @@ orbital ListenerOrbital {
             std::net::TcpStream::connect(("127.0.0.1", port)).expect("the listener accepts");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while runtime
-            .get_state("Listen", RUN_ENTITY)
+            .get_state(None, "Listen", RUN_ENTITY)
             .map(|s| s.current_state)
             != Some("serving".to_string())
         {
