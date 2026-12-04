@@ -5,7 +5,7 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 #[cfg(not(feature = "dhat-heap"))]
 #[global_allocator]
 static ALLOC: orbital_core::alloc_meter::CountingAlloc<mimalloc::MiMalloc> =
-    orbital_core::alloc_meter::CountingAlloc::with_totals(mimalloc::MiMalloc); // DIAG-MEM
+    orbital_core::alloc_meter::CountingAlloc::thread_only(mimalloc::MiMalloc);
 
 fn main() -> anyhow::Result<()> {
     #[cfg(feature = "dhat-heap")]
