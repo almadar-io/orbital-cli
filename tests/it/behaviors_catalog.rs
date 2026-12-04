@@ -5,7 +5,7 @@
 // contract and the shapes are asserted exactly.
 
 use orbital_core::json_value::{from_json_str, from_json_slice};
-use orbital_core::vector_store::{quantize, text_key, VectorStore};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -19,13 +19,48 @@ fn orb_bin() -> PathBuf {
 const CARD_VECTOR: [f32; 4] = [1.27, -0.01, -1.28, 0.1];
 const CAPABILITY_VECTOR: [f32; 4] = [0.5, 0.25, -0.5, 1.0];
 
-fn decoded(v: &[f32]) -> Vec<f64> {
-    let q = quantize(v);
-    let scale: f64 = q.scale.to_string().parse().unwrap();
-    q.bytes
+/// The int8 quantization a store record holds: scale = max |v| rounded to 6 significant digits, each value
+/// round-half-up of v / scale * 127 (std-vector-quantize's rule).
+fn quantize(v: &[f32]) -> (f32, Vec<i8>) {
+    let max = v.iter().fold(0f64, |m, x| m.max(f64::from(*x).abs()));
+    let scale = if max == 0.0 { 1.0 } else { max };
+    let bytes = v.iter().map(|x| (((f64::from(*x) / scale) * 127.0 + 0.5).floor().clamp(-128.0, 127.0)) as i8).collect();
+    (format!("{scale:.5e}").parse::<f64>().unwrap() as f32, bytes)
+}
+
+/// A fixture ORBVEC store (the layout std-vector-write writes): records keyed by sha256(model NUL text), in key order.
+fn write_store(path: &Path, model: &str, records: &[(&str, &[f32])]) {
+    let mut rows: Vec<([u8; 32], f32, Vec<i8>)> = records
         .iter()
-        .map(|b| (f64::from(*b as i8) * scale) / 127.0)
-        .collect()
+        .map(|(text, v)| {
+            let mut h = Sha256::new();
+            h.update(model.as_bytes());
+            h.update([0u8]);
+            h.update(text.as_bytes());
+            let (scale, bytes) = quantize(v);
+            (h.finalize().into(), scale, bytes)
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut buf = b"ORBVEC".to_vec();
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&(model.len() as u16).to_le_bytes());
+    buf.extend_from_slice(model.as_bytes());
+    buf.extend_from_slice(&(rows[0].2.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    for (key, scale, bytes) in &rows {
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&scale.to_le_bytes());
+        buf.extend(bytes.iter().map(|b| *b as u8));
+    }
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, buf).unwrap();
+}
+
+fn decoded(v: &[f32]) -> Vec<f64> {
+    let (scale, bytes) = quantize(v);
+    let scale: f64 = scale.to_string().parse().unwrap();
+    bytes.iter().map(|b| (f64::from(*b) * scale) / 127.0).collect()
 }
 
 /// The embedding text of a fixture card (`index`) and of its capabilities.
@@ -61,17 +96,11 @@ fn package(root: &Path, dir: &str, prefix: &str, model: &str, extra: &[(&str, &s
         ),
     );
     let (card, capability) = card_texts(prefix);
-    VectorStore::insert_many(
+    write_store(
         &pkg.join("dist/vectors.vec"),
         model,
-        4,
-        vec![
-            (text_key(model, &card), quantize(&CARD_VECTOR)),
-            (text_key(model, &capability), quantize(&CAPABILITY_VECTOR)),
-            (text_key(model, &board_text(prefix)), quantize(&CARD_VECTOR)),
-        ],
-    )
-    .unwrap();
+        &[(&card, &CARD_VECTOR), (&capability, &CAPABILITY_VECTOR), (&board_text(prefix), &CARD_VECTOR)],
+    );
     for (rel, content) in extra {
         write(&pkg.join(rel), content);
     }
@@ -446,16 +475,8 @@ fn describe_attaches_knob_vectors_only_with_the_flag_and_reads_them_from_the_sto
         .collect();
     assert_eq!(knob_texts.len(), 2, "{knob_texts:?}");
     let user = p.path().join(".user-vectors");
-    VectorStore::insert_many(
-        &user.join("m1.vec"),
-        "m1",
-        4,
-        knob_texts
-            .iter()
-            .map(|(_, text)| (text_key("m1", text), quantize(&CARD_VECTOR)))
-            .collect(),
-    )
-    .unwrap();
+    let knob_records: Vec<(&str, &[f32])> = knob_texts.iter().map(|(_, text)| (text.as_str(), &CARD_VECTOR[..])).collect();
+    write_store(&user.join("m1.vec"), "m1", &knob_records);
 
     let with = json(&orb(
         p.path(),
