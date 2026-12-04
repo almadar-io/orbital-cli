@@ -2914,7 +2914,7 @@ orbital O {
     }
 
     const AWAITING: &str = r#"{ "name": "awaiting", "version": "1.0.0", "orbitals": [ { "name": "Shelf",
-      "entity": { "name": "Item", "persistence": "persistent", "fields": [ { "name": "id", "type": "string", "required": true } ] },
+      "entity": { "name": "Item", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [ { "name": "id", "type": "string", "required": true } ] },
       "traits": [ { "name": "Browse", "linkedEntity": "Item",
         "stateMachine": { "states": [ { "name": "idle", "isInitial": true }, { "name": "loading" }, { "name": "ready" } ], "events": [ { "key": "INIT" }, { "key": "LOADED" } ],
           "transitions": [ { "from": "idle", "to": "loading", "event": "INIT", "effects": [ ["fetch", "Item", { "emit": { "success": "LOADED" } }] ] },
@@ -2994,7 +2994,7 @@ orbital O {
     }
 
     const REFERENCED_ATOM: &str = r#"{ "name": "atom", "version": "1.0.0", "orbitals": [ { "name": "AtomOrbital",
-      "entity": { "name": "Widget", "persistence": "persistent", "fields": [ { "name": "id", "type": "string", "required": true }, { "name": "n", "type": "number" } ] },
+      "entity": { "name": "Widget", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [ { "name": "id", "type": "string", "required": true }, { "name": "n", "type": "number" } ] },
       "traits": [ { "name": "Widget", "linkedEntity": "Widget", 
         "config": { "k": { "type": "number", "default": 0 } },
         "stateMachine": { "states": [ { "name": "idle", "isInitial": true } ], "events": [ { "key": "LOAD" } ],
@@ -3070,8 +3070,8 @@ orbital O {
     #[test]
     fn read_with_references_pairs_an_orbital_reference_with_the_other_orbitals_of_its_import() {
         let upstream = r#"{ "name": "up", "version": "1.0.0", "config": { "title": { "type": "string", "default": "t" } }, "orbitals": [
-          { "name": "MainOrbital", "entity": { "name": "Widget", "persistence": "persistent", "fields": [ { "name": "id", "type": "string", "required": true } ] }, "traits": [] },
-          { "name": "OtherOrbital", "entity": { "name": "Other", "persistence": "persistent", "fields": [ { "name": "id", "type": "string", "required": true } ] }, "traits": [] } ] }"#;
+          { "name": "MainOrbital", "entity": { "name": "Widget", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [ { "name": "id", "type": "string", "required": true } ] }, "traits": [] },
+          { "name": "OtherOrbital", "entity": { "name": "Other", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [ { "name": "id", "type": "string", "required": true } ] }, "traits": [] } ] }"#;
         let consumer = r#"{ "name": "consumer", "version": "1.0.0", "orbitals": [ { "name": "Local",
           "uses": [ { "from": "./up.orb", "as": "Up", "config": { "title": { "type": "string", "default": "x" } } } ],
           "entity": "Up.orbitals.MainOrbital.entity", "traits": [], "reference": { "ref": "Up.orbitals.MainOrbital" } } ] }"#;
@@ -3103,7 +3103,7 @@ orbital O {
         }
         serde_json::json!({ "name": "App", "version": "1.0.0", "orbitals": [{
             "name": "Shop",
-            "entity": { "name": "Order", "collection": "orders", "persistence": "persistent", "fields": [
+            "entity": { "name": "Order", "collection": "orders", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [
                 { "name": "id", "type": "string", "required": true },
                 { "name": "total", "type": "number", "required": true },
                 { "name": "status", "type": "string" } ] },
@@ -4484,8 +4484,8 @@ orbital O {
     fn a_memory_store_replay_sends_no_row_ask_to_a_declared_driver_and_refuses_what_it_cannot_honor() {
         let mut schema: orbital_core::OrbitalSchema = orbital_core::json_value::from_json_value(&serde_json::json!({
             "name": "shop", "store": "Rows", "orbitals": [{ "name": "Shop",
-                "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows", "fields": [] },
-                "auxiliaryEntities": [{ "name": "Note", "persistence": "persistent", "store": "Rows", "fields": [] }],
+                "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows", "fields": [] },
+                "auxiliaryEntities": [{ "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows", "fields": [] }],
                 "traits": [] }] }))
         .unwrap();
         without_store_drivers(&mut schema);
@@ -4859,7 +4859,7 @@ orbital O {
     fn step_deletes_a_row_an_earlier_request_of_the_same_call_created() {
         let host = ProgramHost;
         let program = from_json(serde_json::json!({ "name": "PApp", "orbitals": [{ "name": "P",
-            "entity": { "name": "Ticket", "persistence": "persistent", "collection": "tickets", "fields": [{ "name": "id", "type": "string" }, { "name": "v", "type": "string", "default": "" }] },
+            "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "tickets", "fields": [{ "name": "id", "type": "string" }, { "name": "v", "type": "string", "default": "" }] },
             "pages": [],
             "traits": [{ "name": "T", "linkedEntity": "Ticket", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }],
