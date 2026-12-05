@@ -51,7 +51,7 @@ impl std::error::Error for Exit {}
 /// Available shell types for code generation
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ShellRenderer {
-    /// The shared Dioxus/Blitz/WGPU renderer the Android shell packages (renderers/native)
+    /// The orbital-canvas GPU renderer the phone shells package (renderers/native); the only one
     NativeGpu,
 }
 
@@ -61,9 +61,9 @@ pub enum ShellType {
     Typescript,
     /// Rust native host running the served program on the kernel, plus Dioxus and TUI clients
     Rust,
-    /// Native Android application with Jetpack Compose
+    /// Native Android app whose pages orbital-canvas draws on the GPU (Rasm)
     Android,
-    /// Native iOS application with SwiftUI
+    /// Native iOS app whose pages orbital-canvas draws on the GPU (Rasm)
     Ios,
     /// Chrome extension (Manifest V3) hosting the program in its service worker
     ChromeExtension,
