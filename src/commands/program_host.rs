@@ -435,7 +435,7 @@ pub(crate) fn owners_fact_of(schema: orbital_core::OrbitalSchema) -> Result<Valu
 }
 
 /// A kernel `schema` is only registered in: nothing of it runs, nothing is asked of a host.
-fn registered_kernel(schema: orbital_core::OrbitalSchema) -> Result<orbital_core::runtime::RuntimeKernel, orbital_core::runtime::KernelError> {
+fn registered_kernel(schema: orbital_core::OrbitalSchema) -> Result<std::sync::Arc<orbital_core::runtime::RuntimeKernel>, orbital_core::runtime::KernelError> {
     use orbital_core::runtime::{EntitySource, InMemoryEntityCache, RuntimeKernel};
     let kernel = RuntimeKernel::new(
         orbital_core::RuntimeEnvironment::Server,

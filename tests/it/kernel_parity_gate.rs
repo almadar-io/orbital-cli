@@ -99,7 +99,7 @@ mod recorded_schedule {
     fn native_run(program: &Json) -> Vec<(RecordedEntry, DispatchOutcomes)> {
         let schema: OrbitalSchema = serde_json::from_value(program.clone()).unwrap();
         let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(OsHandles::default());
         handles.completions.set_sink(Arc::new(KernelCompletionSink::new(
