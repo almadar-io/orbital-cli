@@ -57,6 +57,7 @@ mod recorded_schedule {
     use orbital_core_runtime::kernel::RuntimeKernel;
     use orbital_core_runtime::os_host::completion::KernelCompletionSink;
     use orbital_core_runtime::os_host::OsHandles;
+    use orbital_core_runtime::kernel::owners::OutcomeOwner;
     use orbital_core_runtime::resumable::{BlockingHost, DispatchError, DispatchOutcomes, IoRequest};
     use serde_json::{json, Value as Json};
     use std::sync::Arc;
@@ -96,7 +97,7 @@ mod recorded_schedule {
 
     /// The native kernel runs s1, s2 and s3's STOP at once under a free picker, then s1's second STOP; what its schedule
     /// recorded, each entry with the outcomes of the message it ran.
-    fn native_run(program: &Json) -> Vec<(RecordedEntry, DispatchOutcomes)> {
+    fn native_run(program: &Json) -> Vec<(RecordedEntry, DispatchOutcomes, Vec<OutcomeOwner>)> {
         let schema: OrbitalSchema = serde_json::from_value(program.clone()).unwrap();
         let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
@@ -124,14 +125,16 @@ mod recorded_schedule {
             .map(|entry| {
                 let i = (0..outcomes.len()).find(|&i| !taken[i] && outcomes[i].0 == entry.process).unwrap_or_else(|| panic!("no dispatch for {entry:?}"));
                 taken[i] = true;
-                (entry, outcomes[i].1.clone())
+                let session: std::sync::Arc<str> = std::sync::Arc::from(entry.process.trim_start_matches("session:"));
+                let owners = kernel.outcome_owners_in(&outcomes[i].1, Some(&vec![Some(session); outcomes[i].1.len()]), &[0]);
+                (entry, outcomes[i].1.clone(), owners)
             })
             .collect()
     }
 
     /// A goldens case for std-kernel-dispatch: the native kernel's mail (each session's messages in the order they were
     /// sent), the owners in the order the native schedule ran them, and each run expected to step as it stepped natively.
-    fn replay_case(program_step: &Json, ran: &[(RecordedEntry, DispatchOutcomes)]) -> Json {
+    fn replay_case(program_step: &Json, ran: &[(RecordedEntry, DispatchOutcomes, Vec<OutcomeOwner>)]) -> Json {
         let mut mail = Vec::new();
         for (seq, session) in ["s1", "s2", "s3", "s1"].iter().enumerate() {
             mail.push(json!({ "seq": seq, "owner": format!("session:{session}"), "kind": "dispatch", "items": [{ "trait": "Ticker", "event": "STOP",
@@ -139,17 +142,18 @@ mod recorded_schedule {
         }
         let mut emits = Vec::new();
         let mut ran_payload = Vec::new();
-        for (entry, outcomes) in ran {
+        for (entry, outcomes, owners) in ran {
             assert_eq!(outcomes.len(), 1, "{entry:?} stepped one trait natively: {outcomes:?}");
             let (trait_name, step) = &outcomes[0];
+            let owner = &owners[0];
             let outcome = json!([{ "trait": trait_name, "event": entry.event.clone().expect("a named dispatch"), "from": step.previous_state, "to": step.new_state,
-                "fired": step.executed, "owner": "session", "ownerId": entry.process, "crossing": false }]);
+                "fired": step.executed, "owner": owner.class, "ownerId": owner.id, "crossing": owner.crossing }]);
             emits.push(json!({ "event": "KERNEL_RUN" }));
             emits.push(json!({ "event": "KERNEL_DISPATCHED", "payload": { "outcomes": outcome } }));
             ran_payload.push(json!({ "owner": entry.process, "kind": entry.message, "outcomes": outcome }));
         }
         emits.push(json!({ "event": "KERNEL_SCHEDULED", "payload": { "ran": ran_payload, "missed": [], "mail": [] } }));
-        let owners: Vec<&str> = ran.iter().map(|(entry, _)| entry.process.as_str()).collect();
+        let owners: Vec<&str> = ran.iter().map(|(entry, _, _)| entry.process.as_str()).collect();
         json!({ "id": "a-schedule-the-native-kernel-recorded-replays-to-the-same-outcomes", "steps": [
             program_step,
             { "trait": "KernelDispatch", "event": "KERNEL_SCHEDULE", "payload": { "owners": owners }, "entity": { "mail": mail, "mailSeq": 4 },
