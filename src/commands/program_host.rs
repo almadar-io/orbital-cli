@@ -2214,6 +2214,7 @@ impl ProgramHost {
                     step.payload.clone(),
                     target,
                     render_props,
+                    &[],
                     |s, _| orbital_core::client::render_probe::probe_kernel(s),
                 )
                 .map_err(|e| failure(format!("{op}: render: {e}")))?;
