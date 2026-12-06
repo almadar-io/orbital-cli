@@ -114,7 +114,7 @@ const WELL_FORMED_PERSIST: &str = r#"{
                 "from": "browsing",
                 "to": "saving",
                 "effects": [
-                  ["persist", "create", "Note", { "body": "@payload.body" }, { "emit": { "failure": "SAVE_FAILED", "success": "SAVED" } }]
+                  ["persist", "create", "Note", { "body": ["default", "@payload.body", ""] }, { "emit": { "failure": "SAVE_FAILED", "success": "SAVED" } }]
                 ]
               },
               { "event": "SAVED", "from": "saving", "to": "browsing" },
