@@ -2923,6 +2923,45 @@ orbital O {
         assert!(references.iter().all(|r| r.get("aliasOrbitals").is_none()), "{answer}");
     }
 
+    const REFERENCED_SPEC: &str = r#"{ "name": "records", "version": "1.0.0", "orbitals": [ { "name": "Records", "spec": true,
+      "expects": [ { "kind": "entity", "name": "Widget", "strict": true, "shape": [ { "name": "id", "type": "string", "required": true }, { "name": "shared", "type": "string" } ] } ],
+      "entity": { "name": "Records", "fields": [] }, "traits": [] } ] }"#;
+
+    #[test]
+    fn read_with_references_answers_each_bound_spec_with_its_obligations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("records.orb"), REFERENCED_SPEC).unwrap();
+        let consumer = r#"{ "name": "consumer", "version": "1.0.0", "orbitals": [ { "name": "Owner",
+          "uses": [ { "from": "./records.orb", "as": "Records" } ],
+          "entity": { "name": "Widget", "persistence": "persistent", "fields": [ { "name": "id", "type": "string", "required": true }, { "name": "shared", "type": "string" } ] },
+          "traits": [] } ] }"#;
+        let file = dir.path().join("consumer.orb");
+        std::fs::write(&file, consumer).unwrap();
+        let options = from_json(serde_json::json!({ "references": true, "path": file.display().to_string() })).unwrap();
+        let answer = json(&ProgramHost.run("program/read", &[Value::String(String::new().into()), options]).expect("answers"));
+        let references = answer["references"].as_array().expect("a list");
+        let spec = references.iter().find(|r| r["kind"] == "spec").expect("the bound spec is a reference");
+        assert_eq!(spec["alias"], "Records", "{spec}");
+        assert_eq!(spec["name"], "Records", "{spec}");
+        assert_eq!(spec["path"], "orbitals[0]", "the same path the uses row of this orbital names: {spec}");
+        assert_eq!(spec["declaration"], serde_json::json!({ "file": "records.orb", "index": 0 }), "{spec}");
+        let declared = &answer["files"]["records.orb"]["orbitals"][0];
+        assert_eq!(declared["expects"][0]["name"], "Widget", "{answer}");
+        assert_eq!(declared["expects"][0]["shape"][1]["name"], "shared", "{answer}");
+    }
+
+    #[test]
+    fn control_read_with_references_answers_no_spec_for_an_import_that_is_not_a_spec() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("atom.orb"), REFERENCED_ATOM).unwrap();
+        let file = dir.path().join("consumer.orb");
+        std::fs::write(&file, REFERENCED_CONSUMER).unwrap();
+        let options = from_json(serde_json::json!({ "references": true, "path": file.display().to_string() })).unwrap();
+        let answer = json(&ProgramHost.run("program/read", &[Value::String(String::new().into()), options]).expect("answers"));
+        let references = answer["references"].as_array().expect("a list");
+        assert!(references.iter().all(|r| r["kind"] != "spec"), "{answer}");
+    }
+
     #[test]
     fn read_with_references_answers_no_files_for_a_program_with_no_uses() {
         let dir = tempfile::tempdir().expect("tempdir");
