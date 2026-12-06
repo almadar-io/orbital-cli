@@ -22,7 +22,7 @@ fn locate() -> anyhow::Result<PathBuf> {
     .map_err(failure)
 }
 
-/// The renderer `orb` verifies and screenshots through.
+/// The renderer `orb` paints game canvases and screenshots through.
 pub(crate) const RENDERER: &str = "dioxus";
 
 /// The desktop program's renderer as a Layer 2 probe target: its coverage
@@ -52,16 +52,14 @@ impl RenderTarget for RemoteTarget {
     }
 }
 
+/// Patterns are checked against the web renderer, the one that draws every registered pattern (its component
+/// mapping); game canvases still paint in orb-desktop through orbital-canvas.
 pub(crate) fn target() -> anyhow::Result<RemoteTarget> {
-    let binary = locate()?;
-    match desktop_protocol::request(&binary, DesktopRequest::Coverage { renderer: RENDERER.to_string() }).map_err(failure)? {
-        DesktopReply::Coverage { supported, stubbed } => Ok(RemoteTarget {
-            binary,
-            supported: supported.into_iter().collect(),
-            stubbed: stubbed.into_iter().collect(),
-        }),
-        other => anyhow::bail!("orb-desktop answered {other:?} to a coverage request"),
-    }
+    Ok(RemoteTarget {
+        binary: locate()?,
+        supported: orbital_core::language::pattern_registry::get_all_patterns().into_iter().map(str::to_string).collect(),
+        stubbed: HashSet::new(),
+    })
 }
 
 

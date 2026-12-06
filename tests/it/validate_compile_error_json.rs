@@ -72,7 +72,7 @@ const WELL_FORMED_PERSIST: &str = r#"{
             { "event": "SAVE", "scope": "external", "tier": "domain", "payloadSchema": [{ "name": "body", "type": "string" }] },
             { "event": "SAVED", "scope": "external", "tier": "domain", "payloadSchema": [{ "name": "id", "type": "string" }] },
             { "event": "SAVE_FAILED", "scope": "external", "tier": "internal", "payloadSchema": [{ "name": "error", "type": "string" }] },
-            { "event": "LOADED", "scope": "external", "tier": "domain", "payloadSchema": [{ "name": "data", "type": "[object]", "properties": [{ "name": "id", "type": "string" }, { "name": "body", "type": "string" }] }] },
+            { "event": "LOADED", "scope": "external", "tier": "domain", "payloadSchema": [{ "name": "data", "type": "[object]", "required": true, "properties": [{ "name": "id", "type": "string" }, { "name": "body", "type": "string" }] }] },
             { "event": "LOAD_FAILED", "scope": "external", "tier": "internal", "payloadSchema": [{ "name": "error", "type": "string" }] }
           ],
           "stateMachine": {
@@ -81,7 +81,7 @@ const WELL_FORMED_PERSIST: &str = r#"{
               { "key": "SAVE", "name": "Save", "payloadSchema": [{ "name": "body", "type": "string" }] },
               { "key": "SAVED", "name": "Saved", "payloadSchema": [{ "name": "id", "type": "string" }] },
               { "key": "SAVE_FAILED", "name": "Save Failed", "payloadSchema": [{ "name": "error", "type": "string" }] },
-              { "key": "LOADED", "name": "Loaded", "payloadSchema": [{ "name": "data", "type": "[object]", "properties": [{ "name": "id", "type": "string" }, { "name": "body", "type": "string" }] }] },
+              { "key": "LOADED", "name": "Loaded", "payloadSchema": [{ "name": "data", "type": "[object]", "required": true, "properties": [{ "name": "id", "type": "string" }, { "name": "body", "type": "string" }] }] },
               { "key": "LOAD_FAILED", "name": "Load Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }
             ],
             "states": [
@@ -157,12 +157,9 @@ fn malformed_persist_effect_reports_invalid_via_json() {
         .as_array()
         .expect("errors array present on invalid schema");
     assert!(
-        errors.iter().any(|e| e["code"] == "COMPILATION_ERROR"
-            && e["message"]
-                .as_str()
-                .map(|m| m.starts_with("Compilation error:"))
-                .unwrap_or(false)),
-        "expected a COMPILATION_ERROR row, got: {errors:#?}"
+        errors.iter().any(|e| e["code"] == "ORB_LOAD_EFFECT_UNPARSEABLE"
+            && e["path"] == "Note.NoteFeed.transitions[3].effects[0]"),
+        "expected the load check to name the unreadable persist, got: {errors:#?}"
     );
 }
 

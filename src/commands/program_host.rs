@@ -1,4 +1,4 @@
-//! The native host of the language trio's server effects (`program/read|print|validate`, `behavior/catalog|describe|
+//! Th native host of the language trio's server effects (`program/read|print|validate`, `behavior/catalog|describe|
 //! source|resolve`): the kernel's `SubstrateHandler` answered by `orb`'s own functions, in process. Its JS twin is
 //! `runProgramEffect` in `@almadar/runtime` (`host/program`), which runs these same functions through the `orb`
 //! commands (`emit orb`, `emit lolo`, `stamp` + `validate --json --deny-warnings`, `behaviors catalog|describe|source
@@ -6,6 +6,7 @@
 
 use crate::reflect::{self, DescribeTarget};
 use orbital_core::effects::executor::{SubstrateFailure, SubstrateHandler};
+use orbital_core::operator_options::{BehaviorCatalogOptions, BehaviorCatalogScope, OptionError, ProgramReadInspection};
 use orbital_core::Value;
 use std::path::{Path, PathBuf};
 
@@ -366,7 +367,18 @@ pub(crate) fn resolve_vectors(
 
 /// The resolved program at `path` and each `uses lazy` behavior split off it, as `{ program, lazy: [{ orbital, program }] }`,
 /// keys in declaration order; nothing is written, so a program with lazy behaviors or locales is not refused.
+#[cfg(test)]
 pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Value> {
+    resolved_value_with(path, placements, false, false, false)
+}
+
+/// [`resolved_value`], with `owners`: the kernel's owners fact of the root program (`program/inputs { owners: true }`'s
+/// shape, EXEC-CONC-10), from the program registered in a kernel of its own that runs nothing: no `INIT`, no `$MOUNT`,
+/// no tick, no seed, no host ask. With `load_check`: `loadCheck: [{ program, findings }]`, the kernel's check at load
+/// (EXEC-LOAD-3) of the root program and of each lazy one, every finding a validation error (`code`, `path`, `message`,
+/// `entity?`, `field?`); nothing is registered. With `origin`: the root program's client origin table (`{ entries: [{ trait,
+/// event, origin }] }`, the table the kernel's client gate reads, G-CROSS-959), from the same registered kernel.
+pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, origin: bool, load_check: bool) -> anyhow::Result<Value> {
     use orbital_compiler::phases::lazy::resolved_value as canonical;
     use orbital_core::value_serialize::to_value;
     let (entry, lazy) = super::dev::resolved_with_lazy(path)?;
@@ -379,6 +391,21 @@ pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Va
     let schemas: Vec<&orbital_core::OrbitalSchema> = std::iter::once(resolved).chain(lazy.iter().map(|child| &child.schema)).collect();
     let programs: Vec<&Value> = std::iter::once(&program).chain(children.iter().map(|(_, child)| child)).collect();
     let placed = if placements { Some(effect_placements_value(&schemas, &programs)?) } else { None };
+    let checked = if load_check {
+        let checked = schemas
+            .iter()
+            .map(|schema| {
+                let findings = to_value(&orbital_core::runtime::kernel::load_check::check(schema))?;
+                Ok(Value::object(orbital_core::ValueMap::from_iter([
+                    ("program".into(), Value::String(schema.name.clone().into())),
+                    ("findings".into(), findings),
+                ])))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Some(Value::array(checked))
+    } else {
+        None
+    };
     let lazy = children
         .into_iter()
         .map(|(orbital, child)| Value::object(orbital_core::ValueMap::from_iter([("orbital".into(), orbital), ("program".into(), child)])))
@@ -387,7 +414,36 @@ pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Va
     if let Some(placed) = placed {
         answer.insert("placements".into(), placed);
     }
+    if owners || origin {
+        let kernel = registered_kernel(resolved.clone()).map_err(|e| anyhow::anyhow!("Failed to register {}: {e}", path.display()))?;
+        if owners {
+            answer.insert("owners".into(), kernel.owners_fact());
+        }
+        if origin {
+            answer.insert("origin".into(), kernel.client_origin_fact());
+        }
+    }
+    if let Some(checked) = checked {
+        answer.insert("loadCheck".into(), checked);
+    }
     Ok(Value::object(answer))
+}
+
+/// The owners fact of `schema` as the kernel computes it, from a kernel the program is only registered in.
+pub(crate) fn owners_fact_of(schema: orbital_core::OrbitalSchema) -> Result<Value, orbital_core::runtime::KernelError> {
+    registered_kernel(schema).map(|kernel| kernel.owners_fact())
+}
+
+/// A kernel `schema` is only registered in: nothing of it runs, nothing is asked of a host.
+fn registered_kernel(schema: orbital_core::OrbitalSchema) -> Result<std::sync::Arc<orbital_core::runtime::RuntimeKernel>, orbital_core::runtime::KernelError> {
+    use orbital_core::runtime::{EntitySource, InMemoryEntityCache, RuntimeKernel};
+    let kernel = RuntimeKernel::new(
+        orbital_core::RuntimeEnvironment::Server,
+        std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
+        orbital_core::KernelConfig { load_check: orbital_core::runtime::config::LoadCheck::Off, ..orbital_core::KernelConfig::default() },
+    );
+    kernel.register_schema(schema)?;
+    Ok(kernel)
 }
 
 /// Where the kernel runs each call of `programs` (the root and each lazy child) that its registry site puts on the server
@@ -514,9 +570,32 @@ fn from_json(value: serde_json::Value) -> Result<Value, SubstrateFailure> {
     orbital_core::json_value::from_json_value(&value).map_err(|e| failure(e.to_string()))
 }
 
-/// The `program/read` modes `options` turns on, in the order they are documented.
-fn read_modes(options: Option<&Value>) -> Vec<&'static str> {
-    ["stamp", "inspect", "loaded", "embeds", "resolve", "references", "findings"].into_iter().filter(|mode| option_flag(options, mode) == Some(true)).collect()
+/// The `program/read` modes `inspection` turns on, in the order they are documented.
+fn read_modes(inspection: &ProgramReadInspection) -> Vec<&'static str> {
+    [
+        ("stamp", inspection.stamp),
+        ("inspect", inspection.inspect),
+        ("loaded", inspection.loaded),
+        ("embeds", inspection.embeds),
+        ("resolve", inspection.resolve),
+        ("references", inspection.references),
+        ("findings", inspection.findings),
+    ]
+    .into_iter()
+    .filter(|(_, on)| *on == Some(true))
+    .map(|(mode, _)| mode)
+    .collect()
+}
+
+fn refused(error: OptionError) -> SubstrateFailure {
+    failure(error.to_string())
+}
+
+/// `path` as an absolute path, or the refusal naming the `form` that needs it.
+fn absolute_path(op: &str, path: Option<&str>, form: &str) -> Result<PathBuf, SubstrateFailure> {
+    path.map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| failure(format!("{op}: `{form}` needs the program's absolute `path`")))
 }
 
 /// A boolean option of an op's options argument; absent or not a boolean is `None`.
@@ -1037,12 +1116,6 @@ fn generate_answer(report: &orbital_compiler::mixed::CompileReport, web_client: 
     })
 }
 
-/// The program at `path`, parsed and resolved the way a cascade runs it.
-fn resolve_program(path: &Path) -> anyhow::Result<orbital_core::OrbitalSchema> {
-    let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path.display(), e))?;
-    resolve_parsed(parsed_text(&text, path)?, path)
-}
-
 fn resolve_parsed(schema: orbital_core::OrbitalSchema, path: &Path) -> anyhow::Result<orbital_core::OrbitalSchema> {
     use orbital_compiler::{phases::lazy::resolve_program_with_path, CompilerOptions};
     let (resolved, _lazy) = resolve_program_with_path(schema, &CompilerOptions::from_env(), Some(path))
@@ -1052,6 +1125,7 @@ fn resolve_parsed(schema: orbital_core::OrbitalSchema, path: &Path) -> anyhow::R
 
 /// The program at `path` resolved with each step's `config` knob values written over its trait's defaults, as
 /// [`run_cascade`] runs it.
+#[cfg(test)]
 fn resolve_with_step_config(path: &Path, steps: &[serde_json::Value]) -> anyhow::Result<orbital_core::OrbitalSchema> {
     resolve_with_step_config_at(path, path, steps)
 }
@@ -1126,7 +1200,7 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
             replay_kernel = RuntimeKernel::new(
                 orbital_core::RuntimeEnvironment::Server,
                 std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
-                orbital_core::KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
+                orbital_core::KernelConfig { clock: Some(clock.dispatch_clock()), test_hosts: true, ..Default::default() },
             );
             replay_kernel.register_schema(resolved).map_err(|e| anyhow::anyhow!("Failed to register {}: {e}", path.display()))?;
             &replay_kernel
@@ -1141,35 +1215,26 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
         tracing::warn!(target: orbital_core::logging::ns::CLI, "program/step: cost was asked but this orb counts no allocations (no counting allocator), so no step carries a cost");
     }
     let _cost = cost.then(|| orbital_core::runtime::RuntimeKernel::cost_scope());
-    play_steps(kernel, &clock, &credentials, &answers, &defs, steps, live, keep_states, &mut |trait_name, event, payload, settle_ms| match &live_host {
+    play_steps(kernel, &clock, &credentials, &answers, &defs, steps, live, keep_states, &mut |trait_name, event, payload, settle_ms, session| match &live_host {
         Some((host, _files)) => {
             host.tap_completions();
-            let played = host.dispatch(trait_name, orbital_core::RUNTIME_SINGLETON, event, payload).map_err(|e| e.to_string());
+            let played = host.dispatch(session, trait_name, orbital_core::RUNTIME_SINGLETON, event, payload).map_err(|e| e.to_string());
             settle_open_calls(host, settle_ms);
             let completions = host.take_completions();
             played.and_then(|dispatched| orbital_core::step_replay::with_completions(dispatched, completions))
         }
-        None => replay_dispatch(kernel, &credentials, &answers, trait_name, event, payload),
+        None => replay_dispatch(kernel, &credentials, &answers, trait_name, event, payload, session),
     })
     .map_err(|refusal| anyhow::anyhow!(refusal.error))
 }
 
 /// A live step waits for its open keyed calls to end; with `settleMs`, one still open after it is cancelled.
 fn settle_open_calls(host: &orbital_shell_rust::host::Host, settle_ms: Option<f64>) {
-    let (stop, stopped) = std::sync::mpsc::channel::<()>();
-    match settle_ms {
-        Some(ms) => {
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(ms.max(0.0) as u64));
-                let _ = stop.send(());
-            });
-            orbital_shell_rust::host::run::hold(host, &stopped);
-        }
-        None => {
-            orbital_shell_rust::host::run::hold(host, &stopped);
-            drop(stop);
-        }
-    }
+    let stop = match settle_ms {
+        Some(ms) => orbital_shell_rust::host::run::Stop::after(std::time::Duration::from_millis(ms.max(0.0) as u64)),
+        None => orbital_shell_rust::host::run::Stop::default(),
+    };
+    orbital_shell_rust::host::run::hold(host, &stop);
 }
 
 fn issues(report: &serde_json::Value, key: &str) -> Vec<serde_json::Value> {
@@ -1308,33 +1373,26 @@ impl ProgramHost {
     /// and writes, as `{ program, text, loadedResolved, programPath?, catalogs? }` (`loadedResolved`: the source carried the `resolved` stamp, EXEC-LOAD-1, and is answered as it was read, `output` unwritten; `programPath`: the source when it was resolved, `output` when written, absent in memory); the file at the absolute `path` is read, not `text`. A program that declares locales and has no `output` answers each locale's merged catalog in `catalogs` (locale to qualified key to message) and writes nothing.
     /// `text: false` without `output` answers `{ program, lazy: [{ orbital, program }] }` and writes nothing, so a program with lazy
     /// behaviors or locales is not refused (the lint input reads programs this way); with `output` it is the same read without `text` in the answer.
-    fn read_resolved(options: &serde_json::Value) -> Result<Value, SubstrateFailure> {
-        let path = options
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .map(std::path::Path::new)
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| failure("program/read: `resolve` needs the program's absolute `path`"))?;
-        let output = match options.get("output") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(out)) => Some(std::path::PathBuf::from(out)),
-            Some(_) => return Err(failure("program/read: `output` must be a path")),
+    /// `owners: true` (with `text: false`, no `output`) adds `owners`, the root program's owners fact in `program/inputs { owners: true }`'s shape,
+    /// from a kernel the program is only registered in: nothing of it runs.
+    fn read_resolved(inspection: &ProgramReadInspection) -> Result<Value, SubstrateFailure> {
+        let path = absolute_path("program/read", inspection.path.as_deref(), "resolve")?;
+        let path = path.as_path();
+        let output = inspection.output.as_deref().map(PathBuf::from);
+        let text_off = output.is_none() && inspection.text == Some(false);
+        let answered = |asked: Option<bool>, field: &str| match asked {
+            None | Some(false) => Ok(false),
+            Some(true) if text_off => Ok(true),
+            Some(true) => Err(failure(format!("program/read: `{field}` answers with `text: false` and no `output`"))),
         };
-        let placements = match options.get("placements") {
-            None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
-            Some(serde_json::Value::Bool(true)) if output.is_none() && options.get("text") == Some(&serde_json::Value::Bool(false)) => true,
-            Some(serde_json::Value::Bool(true)) => return Err(failure("program/read: `placements` answers with `text: false` and no `output`")),
-            Some(_) => return Err(failure("program/read: `placements` must be a boolean")),
-        };
-        let with_text = match options.get("text") {
-            None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(true)) => true,
-            Some(serde_json::Value::Bool(false)) if output.is_none() => {
-                return resolved_value(path, placements)
-                    .map_err(|e| failure(format!("program/read: {e}")));
-            }
-            Some(serde_json::Value::Bool(false)) => false,
-            Some(_) => return Err(failure("program/read: `text` must be a boolean")),
-        };
+        let placements = answered(inspection.placements, "placements")?;
+        let owners = answered(inspection.owners, "owners")?;
+        let origin = answered(inspection.origin, "origin")?;
+        let load_check = answered(inspection.load_check, "loadCheck")?;
+        if text_off {
+            return resolved_value_with(path, placements, owners, origin, load_check).map_err(|e| failure(format!("program/read: {e}")));
+        }
+        let with_text = inspection.text != Some(false);
         let read = resolved_read(path, output.as_deref())
             .map_err(|e| failure(format!("program/read: {e}")))?;
         let program: Value = orbital_core::json_value::program_from_json(read.text.as_bytes()).map_err(|e| failure(e.to_string()))?;
@@ -1354,13 +1412,12 @@ impl ProgramHost {
 
     /// `program/read { stamp: true, path, prior?, imports?, output? }`: what `orb stamp` prints, as `{ program, text }`;
     /// with `output` the stamped text is written to that file (as `--output`) and printed by nobody.
-    fn read_stamped(options: &serde_json::Value) -> Result<Value, SubstrateFailure> {
-        let options = Options::of("program/read", options)?;
-        options.only("stamp", &["stamp", "path", "prior", "imports", "output"])?;
-        let path = options.absolute("path", "stamp")?;
-        let prior = options.path("prior")?;
-        let imports = options.path("imports")?;
-        let output = options.path("output")?;
+    fn read_stamped(options: &serde_json::Value, inspection: &ProgramReadInspection) -> Result<Value, SubstrateFailure> {
+        Options::of("program/read", options)?.only("stamp", &["stamp", "path", "prior", "imports", "output"])?;
+        let path = absolute_path("program/read", inspection.path.as_deref(), "stamp")?;
+        let prior = inspection.prior.as_deref().map(PathBuf::from);
+        let imports = inspection.imports.as_deref().map(PathBuf::from);
+        let output = inspection.output.as_deref().map(PathBuf::from);
         let text = stamped_json(&path, prior.as_deref(), imports.as_deref())
             .map_err(|e| failure(format!("program/read: {e}")))?;
         if let Some(out) = &output {
@@ -1377,10 +1434,9 @@ impl ProgramHost {
     /// `{ kind, alias, name, path, callSite, declaration }`: the reference as written, and its declaration addressed as
     /// `{ file, index }` (an orbital), `{ file, orbital, trait }` (a trait of that file's orbital) or, for a `uses`, the
     /// import's app-level config.
-    fn read_references(options: &serde_json::Value) -> Result<Value, SubstrateFailure> {
-        let options = Options::of("program/read", options)?;
-        options.only("references", &["references", "path"])?;
-        let path = options.absolute("path", "references")?;
+    fn read_references(options: &serde_json::Value, inspection: &ProgramReadInspection) -> Result<Value, SubstrateFailure> {
+        Options::of("program/read", options)?.only("references", &["references", "path"])?;
+        let path = absolute_path("program/read", inspection.path.as_deref(), "references")?;
         let (program, answer) = referenced_program(&path)
             .map_err(|e| failure(format!("program/read: {e}")))?;
         let (files, references) = match answer {
@@ -1576,16 +1632,12 @@ impl ProgramHost {
     /// topics view are std's (`std-orb-behaviors`, `std-orb-vectors`). `texts: true` adds the facts the
     /// embedding texts read: `name`, `rank` and `textOrder` (the package's first-mention place and the row's path order), `defaultEntityName`, `connectableEvents` and the raw `capabilitiesText`.
     fn catalog(scope: Option<&Value>, options: Option<&Value>) -> Result<Value, SubstrateFailure> {
-        let json = scope.map(to_json).unwrap_or(serde_json::Value::Null);
-        let strings = |key: &str| -> Option<Vec<String>> {
-            json.get(key).and_then(serde_json::Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-        };
-        let Some(paths) = strings("paths") else {
-            return Err(failure("behavior/catalog: paths: expected a list of registry folders"));
-        };
-        let exposure = strings("exposure").unwrap_or_default();
-        let with_traits = option_flag(options, "traits") != Some(false);
-        let with_texts = option_flag(options, "texts") == Some(true);
+        let scope = BehaviorCatalogScope::read(scope).map_err(refused)?;
+        let options = BehaviorCatalogOptions::read(options).map_err(refused)?;
+        let paths = scope.paths;
+        let exposure = scope.exposure.unwrap_or_default();
+        let with_traits = options.traits != Some(false);
+        let with_texts = options.texts == Some(true);
         let started = std::time::Instant::now();
         // A plain listing needs only path and header facts; traits and the embedding texts need the lowered program.
         let depth = if with_traits || with_texts { reflect::RowDepth::Program } else { reflect::RowDepth::Header };
@@ -2019,6 +2071,9 @@ impl ProgramHost {
                     "{op}: a request's identity must be an identity object or null"
                 )));
             }
+            if r.get("client").is_some_and(|c| !c.is_boolean() && !c.is_null()) {
+                return Err(failure(format!("{op}: a request's client must be true or false")));
+            }
             if r.get("settleMs").is_some_and(|n| !n.is_number()) {
                 return Err(failure(format!(
                     "{op}: a request's settleMs must be a number of milliseconds"
@@ -2051,7 +2106,7 @@ impl ProgramHost {
                 "event": field("event").unwrap_or(serde_json::Value::Null),
                 "payload": field("payload").unwrap_or(serde_json::json!({})),
             });
-            for key in ["from", "entity", "config", "now", "settleMs", "identity", "session", "credentials", "answers"] {
+            for key in ["from", "entity", "config", "now", "settleMs", "identity", "session", "credentials", "answers", "client"] {
                 if let Some(v) = field(key) {
                     step[key] = v;
                 }
@@ -2159,6 +2214,7 @@ impl ProgramHost {
                     step.payload.clone(),
                     target,
                     render_props,
+                    &[],
                     |s, _| orbital_core::client::render_probe::probe_kernel(s),
                 )
                 .map_err(|e| failure(format!("{op}: render: {e}")))?;
@@ -2299,51 +2355,51 @@ impl SubstrateHandler for ProgramHost {
 impl ProgramHost {
     fn run_op(&self, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure> {
         match op {
-            "program/read" => match args.first() {
-                Some(Value::String(_)) if read_modes(args.get(1)).len() > 1 => Err(failure(format!(
-                    "program/read: unsupported option \"{}\" with `{}`: one of inspect, loaded, embeds, resolve, stamp, references, findings per call",
-                    read_modes(args.get(1))[1],
-                    read_modes(args.get(1))[0]
-                ))),
-                Some(Value::String(text)) if option_flag(args.get(1), "inspect") == Some(true) => {
-                    let options = to_json(&args[1]);
-                    super::program_inspect::inspect(text, &options).and_then(from_json)
-                }
-                Some(Value::String(text)) if option_flag(args.get(1), "loaded") == Some(true) => {
-                    super::program_inspect::loaded(text, &to_json(&args[1])).and_then(from_json)
-                }
-                Some(Value::String(text)) if option_flag(args.get(1), "embeds") == Some(true) => {
-                    let embeds = orbital_lolo::embeds::inline_embeds(text)
-                        .map_err(|e| failure(format!("program/read: {e}")))?;
-                    serialized(&embeds)
-                }
-                Some(Value::String(text)) if option_flag(args.get(1), "findings") == Some(true) => {
-                    let found: Vec<serde_json::Value> = crate::utils::validation::source_findings(text)
-                        .into_iter()
-                        .map(|f| {
-                            serde_json::json!({
-                                "code": f.code,
-                                "path": f.path,
-                                "message": f.message,
-                                "suggestion": f.suggestion.unwrap_or_default(),
-                                "severity": "warning",
+            "program/read" => {
+                let inspection = ProgramReadInspection::read(args.get(1)).map_err(refused)?;
+                let modes = read_modes(&inspection);
+                match args.first() {
+                    Some(Value::String(_)) if modes.len() > 1 => Err(failure(format!(
+                        "program/read: unsupported option \"{}\" with `{}`: one of inspect, loaded, embeds, resolve, stamp, references, findings per call",
+                        modes[1],
+                        modes[0]
+                    ))),
+                    Some(Value::String(text)) if inspection.inspect == Some(true) => {
+                        let options = to_json(&args[1]);
+                        super::program_inspect::inspect(text, &options).and_then(from_json)
+                    }
+                    Some(Value::String(text)) if inspection.loaded == Some(true) => {
+                        super::program_inspect::loaded(text, &to_json(&args[1])).and_then(from_json)
+                    }
+                    Some(Value::String(text)) if inspection.embeds == Some(true) => {
+                        let embeds = orbital_lolo::embeds::inline_embeds(text)
+                            .map_err(|e| failure(format!("program/read: {e}")))?;
+                        serialized(&embeds)
+                    }
+                    Some(Value::String(text)) if inspection.findings == Some(true) => {
+                        let found: Vec<serde_json::Value> = crate::utils::validation::source_findings(text)
+                            .into_iter()
+                            .map(|f| {
+                                serde_json::json!({
+                                    "code": f.code,
+                                    "path": f.path,
+                                    "message": f.message,
+                                    "suggestion": f.suggestion.unwrap_or_default(),
+                                    "severity": "warning",
+                                })
                             })
-                        })
-                        .collect();
-                    from_json(serde_json::Value::Array(found))
+                            .collect();
+                        from_json(serde_json::Value::Array(found))
+                    }
+                    Some(Value::String(_)) if inspection.resolve == Some(true) => Self::read_resolved(&inspection),
+                    Some(Value::String(_)) if inspection.references == Some(true) => {
+                        Self::read_references(&to_json(&args[1]), &inspection)
+                    }
+                    Some(Value::String(_)) if inspection.stamp == Some(true) => Self::read_stamped(&to_json(&args[1]), &inspection),
+                    Some(Value::String(text)) => self.read(text),
+                    _ => Err(failure("program/read: expected .lolo text")),
                 }
-                Some(Value::String(_)) if option_flag(args.get(1), "resolve") == Some(true) => {
-                    Self::read_resolved(&to_json(&args[1]))
-                }
-                Some(Value::String(_)) if option_flag(args.get(1), "references") == Some(true) => {
-                    Self::read_references(&to_json(&args[1]))
-                }
-                Some(Value::String(_)) if option_flag(args.get(1), "stamp") == Some(true) => {
-                    Self::read_stamped(&to_json(&args[1]))
-                }
-                Some(Value::String(text)) => self.read(text),
-                _ => Err(failure("program/read: expected .lolo text")),
-            },
+            }
             "program/print" if has_option(args.get(1), "target") => Self::print_target(&to_json(&args[1])),
             "program/print" => match PrintSource::of(args.get(1))? {
                 Some(source) => source.print(),
@@ -2511,6 +2567,84 @@ orbital O {
         let expected = resolved_read(&file, None).map(|r| r.text).expect("orb resolve");
         assert_eq!(answer["text"], serde_json::Value::String(expected.clone()));
         assert_eq!(answer["program"], orbital_core::json_value::program_from_json::<serde_json::Value>(expected.as_bytes()).unwrap());
+    }
+
+    const OWNERS: &str = "app owners-read [\n  version: \"1.0.0\"\n]\n\norbital Shop {\n  entity Cart [runtime] {\n    id : string!\n  }\n\n  trait View -> Cart {\n    initial: idle\n    state idle {\n      GO -> idle\n        (emit ASK { })\n    }\n    emits {\n      ASK -> external { }\n    }\n  }\n\n  trait Desk -> Cart {\n    initial: idle\n    state idle {\n      INIT -> booted\n        (emit WORK { key: \"r1\" })\n      ASK -> idle\n        (emit WORK { key: \"r1\" })\n    }\n    state booted {\n      INIT -> booted\n      ASK -> booted\n    }\n    emits {\n      WORK -> external { key : string! }\n    }\n    listens {\n      View.ASK -> ASK\n    }\n  }\n\n  trait Line -> Cart {\n    initial: idle\n    state idle {\n      WORK -> idle\n    }\n    listens {\n      Desk.WORK -> WORK per @payload.key\n    }\n  }\n\n  page boot as Back -> Desk, Line\n  page \"/\" as Home -> View\n}\n";
+
+    // P-058 owner ruling 2026-12-01: the lint index reads each trait's owner class and the delivery edges from the kernel.
+    #[test]
+    fn read_with_resolve_and_owners_answers_the_kernels_owners_fact_without_running_the_program() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("owners.lolo");
+        std::fs::write(&file, OWNERS).unwrap();
+        let read = |options: serde_json::Value| ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(options).unwrap()]);
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "owners": true, "path": file.display().to_string() })).expect("resolves"));
+        let owner = |name: &str| answer["owners"]["traits"].as_array().expect("owners.traits").iter().find(|t| t["trait"] == name).unwrap_or_else(|| panic!("no {name}: {answer}"))["owner"].clone();
+        assert_eq!((owner("View"), owner("Desk"), owner("Line")), (serde_json::json!("session"), serde_json::json!("shared"), serde_json::json!("row")));
+        let schema = super::super::dev::resolved_file(&file).expect("resolves").schema().clone();
+        assert_eq!(answer["owners"], json(&owners_fact_of(schema).expect("registers")), "the kernel's own fact, one shape");
+        let plain = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": file.display().to_string() })).expect("resolves"));
+        assert!(plain.get("owners").is_none(), "control: no option, no owners: {plain}");
+        let refused = read(serde_json::json!({ "resolve": true, "owners": true, "path": file.display().to_string() })).unwrap_err();
+        assert!(refused.message.contains("`owners` answers with `text: false`"), "{}", refused.message);
+    }
+
+    // S-W1 (G-CROSS-959): the client-oracle lint reads the gate's own origin table through the lint input's door.
+    #[test]
+    fn read_with_resolve_and_origin_answers_the_kernels_client_origin_table() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("origin.lolo");
+        let input = "emits {\n      ASK -> external { }\n    }\n    listens {\n      GO -> input { }\n    }\n  }";
+        std::fs::write(&file, OWNERS.replacen("emits {\n      ASK -> external { }\n    }\n  }", input, 1)).unwrap();
+        let read = |options: serde_json::Value| ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(options).unwrap()]);
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "origin": true, "path": file.display().to_string() })).expect("resolves"));
+        let entries = answer["origin"]["entries"].as_array().unwrap_or_else(|| panic!("origin.entries: {answer}"));
+        assert!(entries.iter().any(|e| e["trait"] == "View" && e["event"] == "GO"), "the declared input is a client's: {answer}");
+        assert!(!entries.iter().any(|e| e["trait"] == "Line"), "a row trait nobody may send to is absent: {answer}");
+        let schema = super::super::dev::resolved_file(&file).expect("resolves").schema().clone();
+        assert_eq!(answer["origin"], json(&registered_kernel(schema).expect("registers").client_origin_fact()), "the gate's own table, one shape");
+        let plain = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": file.display().to_string() })).expect("resolves"));
+        assert!(plain.get("origin").is_none(), "control: no option, no origin: {plain}");
+        let refused = read(serde_json::json!({ "resolve": true, "origin": true, "path": file.display().to_string() })).unwrap_err();
+        assert!(refused.message.contains("`origin` answers with `text: false`"), "{}", refused.message);
+    }
+
+    // K2 (EXEC-LOAD-3): the corpus count reads the kernel's check at load through the door the lint input already uses.
+    #[test]
+    fn read_with_resolve_and_load_check_answers_the_kernels_findings_without_registering() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("checked.lolo");
+        std::fs::write(&file, OWNERS.replacen("id : string!\n  }", "id : string!\n    seenAt : instant! = 0\n  }", 1)).unwrap();
+        let read = |options: serde_json::Value| ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(options).unwrap()]);
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "loadCheck": true, "path": file.display().to_string() })).expect("resolves"));
+        let root = &answer["loadCheck"][0];
+        let schema = super::super::dev::resolved_file(&file).expect("resolves").schema().clone();
+        assert_eq!(root["program"], serde_json::json!(schema.name));
+        let findings = root["findings"].as_array().expect("findings");
+        assert!(findings.iter().any(|f| f["code"] == "ORB_LOAD_DEFAULT_MISFIT" && f["field"] == "seenAt"), "{answer}");
+        assert_eq!(root["findings"], serde_json::to_value(orbital_core::runtime::kernel::load_check::check(&schema)).unwrap(), "the kernel's own check, one shape");
+        let plain = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": file.display().to_string() })).expect("resolves"));
+        assert!(plain.get("loadCheck").is_none(), "control: no option, no findings: {plain}");
+        let refused = read(serde_json::json!({ "resolve": true, "loadCheck": true, "path": file.display().to_string() })).unwrap_err();
+        assert!(refused.message.contains("`loadCheck` answers with `text: false`"), "{}", refused.message);
+    }
+
+    #[test]
+    fn read_with_resolve_and_owners_answers_the_owners_fact_of_a_program_with_a_load_finding() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("flawed.lolo");
+        std::fs::write(&file, OWNERS.replacen("id : string!\n  }", "id : string!\n    seenAt : instant! = 0\n  }", 1)).unwrap();
+        let read = |options: serde_json::Value| ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(options).unwrap()]);
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "owners": true, "loadCheck": true, "path": file.display().to_string() })).expect("resolves"));
+        let schema = super::super::dev::resolved_file(&file).expect("resolves").schema().clone();
+        assert!(!orbital_core::runtime::kernel::load_check::check(&schema).is_empty(), "the program has a load finding");
+        assert!(answer["loadCheck"][0]["findings"].as_array().is_some_and(|f| !f.is_empty()), "{answer}");
+        assert_eq!(answer["owners"], json(&owners_fact_of(schema).expect("registers")), "the owners fact is still answered");
+        assert!(answer["owners"]["traits"].as_array().is_some_and(|t| t.len() == 3), "{answer}");
     }
 
     #[test]
@@ -2781,7 +2915,7 @@ orbital O {
     }
 
     const AWAITING: &str = r#"{ "name": "awaiting", "version": "1.0.0", "orbitals": [ { "name": "Shelf",
-      "entity": { "name": "Item", "persistence": "persistent", "fields": [ { "name": "id", "type": "string", "required": true } ] },
+      "entity": { "name": "Item", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [ { "name": "id", "type": "string", "required": true } ] },
       "traits": [ { "name": "Browse", "linkedEntity": "Item",
         "stateMachine": { "states": [ { "name": "idle", "isInitial": true }, { "name": "loading" }, { "name": "ready" } ], "events": [ { "key": "INIT" }, { "key": "LOADED" } ],
           "transitions": [ { "from": "idle", "to": "loading", "event": "INIT", "effects": [ ["fetch", "Item", { "emit": { "success": "LOADED" } }] ] },
@@ -2861,7 +2995,7 @@ orbital O {
     }
 
     const REFERENCED_ATOM: &str = r#"{ "name": "atom", "version": "1.0.0", "orbitals": [ { "name": "AtomOrbital",
-      "entity": { "name": "Widget", "persistence": "persistent", "fields": [ { "name": "id", "type": "string", "required": true }, { "name": "n", "type": "number" } ] },
+      "entity": { "name": "Widget", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [ { "name": "id", "type": "string", "required": true }, { "name": "n", "type": "number" } ] },
       "traits": [ { "name": "Widget", "linkedEntity": "Widget", 
         "config": { "k": { "type": "number", "default": 0 } },
         "stateMachine": { "states": [ { "name": "idle", "isInitial": true } ], "events": [ { "key": "LOAD" } ],
@@ -2937,8 +3071,8 @@ orbital O {
     #[test]
     fn read_with_references_pairs_an_orbital_reference_with_the_other_orbitals_of_its_import() {
         let upstream = r#"{ "name": "up", "version": "1.0.0", "config": { "title": { "type": "string", "default": "t" } }, "orbitals": [
-          { "name": "MainOrbital", "entity": { "name": "Widget", "persistence": "persistent", "fields": [ { "name": "id", "type": "string", "required": true } ] }, "traits": [] },
-          { "name": "OtherOrbital", "entity": { "name": "Other", "persistence": "persistent", "fields": [ { "name": "id", "type": "string", "required": true } ] }, "traits": [] } ] }"#;
+          { "name": "MainOrbital", "entity": { "name": "Widget", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [ { "name": "id", "type": "string", "required": true } ] }, "traits": [] },
+          { "name": "OtherOrbital", "entity": { "name": "Other", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [ { "name": "id", "type": "string", "required": true } ] }, "traits": [] } ] }"#;
         let consumer = r#"{ "name": "consumer", "version": "1.0.0", "orbitals": [ { "name": "Local",
           "uses": [ { "from": "./up.orb", "as": "Up", "config": { "title": { "type": "string", "default": "x" } } } ],
           "entity": "Up.orbitals.MainOrbital.entity", "traits": [], "reference": { "ref": "Up.orbitals.MainOrbital" } } ] }"#;
@@ -2970,7 +3104,7 @@ orbital O {
         }
         serde_json::json!({ "name": "App", "version": "1.0.0", "orbitals": [{
             "name": "Shop",
-            "entity": { "name": "Order", "collection": "orders", "persistence": "persistent", "fields": [
+            "entity": { "name": "Order", "collection": "orders", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [
                 { "name": "id", "type": "string", "required": true },
                 { "name": "total", "type": "number", "required": true },
                 { "name": "status", "type": "string" } ] },
@@ -4351,8 +4485,8 @@ orbital O {
     fn a_memory_store_replay_sends_no_row_ask_to_a_declared_driver_and_refuses_what_it_cannot_honor() {
         let mut schema: orbital_core::OrbitalSchema = orbital_core::json_value::from_json_value(&serde_json::json!({
             "name": "shop", "store": "Rows", "orbitals": [{ "name": "Shop",
-                "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows", "fields": [] },
-                "auxiliaryEntities": [{ "name": "Note", "persistence": "persistent", "store": "Rows", "fields": [] }],
+                "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows", "fields": [] },
+                "auxiliaryEntities": [{ "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows", "fields": [] }],
                 "traits": [] }] }))
         .unwrap();
         without_store_drivers(&mut schema);
@@ -4509,6 +4643,37 @@ orbital O {
         assert_eq!(r["outcomes"][1]["effects"][0]["type"], "os/getenv", "the cascaded arm reports its own effect: {r}");
         assert_eq!(r["outcomes"][0]["effects"], r["effects"], "control: the requested trait's entry carries the top-level effects");
         assert_eq!(r["effects"].as_array().map(Vec::len), Some(1), "the top-level effects stay the requested arm's only: {r}");
+    }
+
+    fn client_reach_program() -> Value {
+        from_json(serde_json::json!({ "name": "Reach", "orbitals": [{ "name": "Ui",
+            "entity": { "name": "Obj", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "went", "type": "string" }] },
+            "traits": [
+                { "name": "Panel", "linkedEntity": "Obj", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "button", "label": "Go", "action": "GO" }]] },
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": [["set", "@entity.went", "go"]] }] } },
+                { "name": "Signer", "linkedEntity": "Obj", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "SIGN", "effects": [["set", "@entity.went", "signed"]] }] } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Panel" }] }, { "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Signer" }] }]
+        }] }))
+        .unwrap()
+    }
+
+    // G-CROSS-959: `orb verify-walk --client` plays each row as an outside client through program/step.
+    #[test]
+    fn a_step_request_played_as_a_client_is_refused_an_event_no_client_can_send() {
+        let requests = from_json(serde_json::json!([{ "orbital": "Ui", "trait": "Signer", "from": "idle", "event": "SIGN", "payload": {}, "client": true }])).unwrap();
+        let played = json(&ProgramHost.run("program/step", &[client_reach_program(), requests]).expect("steps"));
+        let r = &played[0]["result"];
+        assert_eq!(r["transitionFired"], false, "{r}");
+        assert!(r["failure"].as_str().is_some_and(|f| f.starts_with("not-client-sendable: ")), "{r}");
+    }
+
+    #[test]
+    fn control_a_step_request_played_as_a_client_plays_a_control_event() {
+        let requests = from_json(serde_json::json!([{ "orbital": "Ui", "trait": "Panel", "from": "idle", "event": "GO", "payload": {}, "client": true }])).unwrap();
+        let played = json(&ProgramHost.run("program/step", &[client_reach_program(), requests]).expect("steps"));
+        assert_eq!(played[0]["result"]["transitionFired"], true, "{played}");
     }
 
     #[test]
@@ -4695,7 +4860,7 @@ orbital O {
     fn step_deletes_a_row_an_earlier_request_of_the_same_call_created() {
         let host = ProgramHost;
         let program = from_json(serde_json::json!({ "name": "PApp", "orbitals": [{ "name": "P",
-            "entity": { "name": "Ticket", "persistence": "persistent", "collection": "tickets", "fields": [{ "name": "id", "type": "string" }, { "name": "v", "type": "string", "default": "" }] },
+            "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "tickets", "fields": [{ "name": "id", "type": "string" }, { "name": "v", "type": "string", "default": "" }] },
             "pages": [],
             "traits": [{ "name": "T", "linkedEntity": "Ticket", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }],
@@ -5014,7 +5179,7 @@ orbital O {
                             ["os/spawn", "sleep", [seconds], { "cwd": null, "env": null, "stdin": "null", "stdout": "null", "stderr": "null", "detached": false },
                                 { "key": "spawn", "emit": { "success": "SPAWNED", "failure": "FAILED" } }]] },
                         { "from": "running", "to": "running", "event": "SPAWNED", "effects": [
-                            ["os/wait", "@payload.pid", { "key": "wait", "emit": { "success": "WAITED", "failure": "FAILED" } }]] },
+                            ["os/wait", "@payload.value.pid", { "key": "wait", "emit": { "success": "WAITED", "failure": "FAILED" } }]] },
                         { "from": "running", "to": "done", "event": "WAITED", "effects": [["set", "@entity.done", true]] },
                         { "from": "running", "to": "idle", "event": "FAILED" }
                     ] } }] }] }))

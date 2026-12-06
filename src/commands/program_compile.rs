@@ -190,9 +190,7 @@ pub(crate) fn compile_run(request: CompileRequest) -> anyhow::Result<CompileRepo
         }
     }
     if let Some(url) = backend_url {
-        if matches!(shell, ShellType::Typescript)
-            || (matches!(shell, ShellType::Android) && matches!(renderer, Some(crate::ShellRenderer::NativeGpu)))
-        {
+        if matches!(shell, ShellType::Typescript | ShellType::Android | ShellType::Ios) {
             shell_options.insert("backendUrl".to_string(), Value::from(url));
         }
     }

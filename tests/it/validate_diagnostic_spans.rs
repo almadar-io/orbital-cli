@@ -88,7 +88,7 @@ orbital NoteOrbital {{
         {rename}
     }}
     listens {{
-      RENAME {{ name: string }}
+      RENAME {{ name: string! }}
     }}
   }}
   page "/note" -> NoteView
@@ -200,7 +200,7 @@ fn edge_an_unknown_effect_sits_on_its_operator() {
         "<Typography content={@entity.name} />",
         "(set @entity.name ?name) (⟦sett⟧ @entity.name ?name)",
     );
-    assert_span("effect", &src, "ORB_EFF_UNKNOWN_TYPE");
+    assert_span("effect", &src, "ORB_LOAD_HEAD_UNKNOWN");
 }
 
 #[test]
