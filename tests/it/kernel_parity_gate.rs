@@ -82,7 +82,7 @@ mod recorded_schedule {
         std::thread::spawn(move || {
             let turn = kernel.host_turn(Some(session.as_str()));
             let start: DispatchStart = Box::new(|turn| turn.start_dispatch("Ticker", None, "STOP", Value::Null, None, None));
-            let result = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(session.clone()), None, None, start).naming("Ticker", "STOP")) {
+            let result = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(session.clone()), None, start).naming("Ticker", "STOP")) {
                 Ok(reply) => reply.wait().map_err(|e| e.to_string()),
                 Err(_) => Err("answered back to run in place".to_string()),
             };
