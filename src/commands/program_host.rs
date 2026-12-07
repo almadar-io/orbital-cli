@@ -787,11 +787,7 @@ fn stamp_and_validate(
     op: &str,
     program: &serde_json::Value,
     prior: Option<&serde_json::Value>,
-    final_program: bool,
 ) -> Result<Checked, SubstrateFailure> {
-    if final_program {
-        return Err(failure(format!("{op}: `final` is retired from the compiler (its checks were archived with the validators); pass a std lint's results as `findings`")));
-    }
     let name = program
         .get("name")
         .and_then(serde_json::Value::as_str)
@@ -1304,10 +1300,10 @@ impl ProgramHost {
         serialized(&orbital_core::runtime::os_grants::OsGrantsReport { findings })
     }
 
-    /// `program/validate { report: true, path, final?, denyWarnings?, findings? }`: the report `orb validate --json` prints
+    /// `program/validate { report: true, path, denyWarnings?, findings? }`: the report `orb validate --json` prints
     /// for the file at the absolute `path` (lowering, types, every validator finding with its source position); each of
     /// `findings` (a std lint's) joins the errors or warnings by its severity, positioned the same way.
-    /// With `catalogs: true` (and no `final`, `patterns`, `services` or `findings`) the report holds the program's
+    /// With `catalogs: true` (and no `patterns`, `services` or `findings`) the report holds the program's
     /// `ORB_I18N_*` catalog findings alone, as the full report carries them: the check for a change to catalogs only.
     /// With `prepare: true` (and no `findings`) it answers the report without lint findings and holds the work up to
     /// them for the program's next report, which places the lint's `findings` in it: run beside the lint.
@@ -1325,12 +1321,12 @@ impl ProgramHost {
             Some(_) => Err(failure(format!("{op}: `{key}` must be a boolean"))),
         };
         for key in options.as_object().into_iter().flat_map(|o| o.keys()) {
-            if !["report", "path", "final", "denyWarnings", "patterns", "services", "findings", "catalogs", "prepare"].contains(&key.as_str()) {
+            if !["report", "path", "denyWarnings", "patterns", "services", "findings", "catalogs", "prepare"].contains(&key.as_str()) {
                 return Err(failure(format!("{op}: unsupported option \"{key}\" with `report`")));
             }
         }
         if flag("catalogs")? {
-            if let Some(other) = ["final", "patterns", "services", "findings"].into_iter().find(|key| !matches!(options.get(*key), None | Some(serde_json::Value::Null))) {
+            if let Some(other) = ["patterns", "services", "findings"].into_iter().find(|key| !matches!(options.get(*key), None | Some(serde_json::Value::Null))) {
                 return Err(failure(format!("{op}: `catalogs` answers the catalog findings alone and takes no `{other}`")));
             }
             let report = crate::utils::validation::catalog_validation_report(path, flag("denyWarnings")?).map_err(|e| failure(format!("{op}: {e}")))?;
@@ -1347,9 +1343,6 @@ impl ProgramHost {
             Some(list) => orbital_core::json_value::from_json_value(&list)
                 .map_err(|e| failure(format!("{op}: `findings` must be a list of {{ code, path, message, suggestion, severity: \"error\" | \"warning\" }}: {e}")))?,
         };
-        if flag("final")? {
-            return Err(failure(format!("{op}: `final` is retired from the compiler (its checks were archived with the validators); pass a std lint's results as `findings`")));
-        }
         if flag("prepare")? {
             if flag("catalogs")? || !findings.is_empty() {
                 return Err(failure(format!("{op}: `prepare` holds the report the lint's `findings` complete and takes neither them nor `catalogs`")));
@@ -1557,17 +1550,12 @@ impl ProgramHost {
         program: serde_json::Value,
         options: Option<&Value>,
     ) -> Result<Value, SubstrateFailure> {
-        let mut final_program = false;
         let mut prior: Option<serde_json::Value> = None;
         match options.map(to_json) {
             None | Some(serde_json::Value::Null) => {}
             Some(serde_json::Value::Object(map)) => {
                 for (key, value) in map {
                     match (key.as_str(), value) {
-                        ("final", serde_json::Value::Bool(b)) => final_program = b,
-                        ("final", _) => {
-                            return Err(failure("program/validate: final must be a boolean"))
-                        }
                         ("prior", p) => {
                             prior = Some(program_arg(
                                 "program/validate prior",
@@ -1584,8 +1572,7 @@ impl ProgramHost {
             }
             Some(_) => return Err(failure("program/validate: options must be an object")),
         }
-        let checked =
-            stamp_and_validate("program/validate", &program, prior.as_ref(), final_program)?;
+        let checked = stamp_and_validate("program/validate", &program, prior.as_ref())?;
         from_json(
             serde_json::json!({ "valid": checked.valid, "errors": checked.errors, "warnings": checked.warnings }),
         )
@@ -1937,14 +1924,12 @@ impl ProgramHost {
         program: serde_json::Value,
         options: Option<&Value>,
     ) -> Result<Value, SubstrateFailure> {
-        let (mut prior, mut final_program) = (None, false);
+        let mut prior = None;
         match options.map(to_json) {
             None | Some(serde_json::Value::Null) => {}
             Some(serde_json::Value::Object(map)) => {
                 for (key, value) in map {
                     match (key.as_str(), value) {
-                        ("final", serde_json::Value::Bool(b)) => final_program = b,
-                        ("final", _) => return Err(failure("program/eval: final must be a boolean")),
                         ("prior", p) => prior = Some(program_arg("program/eval prior", from_json(p).ok().as_ref())?),
                         ("workspace", serde_json::Value::String(id)) if !id.is_empty() => {
                             return Err(SubstrateFailure {
@@ -1959,7 +1944,7 @@ impl ProgramHost {
             }
             Some(_) => return Err(failure("program/eval: options must be an object")),
         }
-        let checked = stamp_and_validate("program/eval", &program, prior.as_ref(), final_program)?;
+        let checked = stamp_and_validate("program/eval", &program, prior.as_ref())?;
         let issues: Vec<serde_json::Value> = checked
             .errors
             .iter()
@@ -3418,6 +3403,16 @@ orbital O {
 
     fn generate_with(options: serde_json::Value) -> Result<Value, SubstrateFailure> {
         ProgramHost.run("program/eval", &[Value::Null, from_json(options).unwrap()])
+    }
+
+    #[test]
+    fn program_validate_and_program_eval_refuse_the_retired_final_option_alike() {
+        let options = from_json(serde_json::json!({ "final": true })).unwrap();
+        let validated = ProgramHost.validate(serde_json::json!({ "name": "app", "orbitals": [] }), Some(&options)).unwrap_err().message;
+        assert!(validated.contains("unsupported option \"final\""), "{validated}");
+        let program = from_json(serde_json::json!({ "name": "app", "orbitals": [] })).unwrap();
+        let evaluated = ProgramHost.run("program/eval", &[program, options]).unwrap_err().message;
+        assert!(evaluated.contains("unsupported option \"final\""), "{evaluated}");
     }
 
     #[test]

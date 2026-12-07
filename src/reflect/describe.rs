@@ -490,6 +490,43 @@ pub(crate) fn describe_summary(spec: &str) -> anyhow::Result<Value> {
     Ok(serde_json::json!({ "behavior": canonical, "knobs": knobs, "orbitals": orbitals }))
 }
 
+/// The trait's text as written in the `.lolo` file that declares it (its source lines, indentation of the trait removed),
+/// with the lines each transition occupies, read through the lowering's source map. `None` when the file is not `.lolo`
+/// or does not declare the trait inline: a composed or `.orb` trait has no authored text to keep.
+fn authored_trait(path: &Path, trait_name: &str) -> anyhow::Result<Option<orbital_lolo::unlower::PrintedTrait>> {
+    if !matches!(path.extension(), Some(e) if e == "lolo") {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("failed to read {}: {e}", path.display()))?;
+    let (schema, map) = orbital_lolo::parse_and_lower_str_with_map(&text, &path.display().to_string())
+        .map_err(|e| anyhow::anyhow!("cannot lower {}: {e}", path.display()))?;
+    let Some((base, declared)) = schema.orbitals.iter().enumerate().find_map(|(oi, orbital)| {
+        orbital.traits.iter().enumerate().find_map(|(ti, t)| match t {
+            TraitReference::Inline(td) if td.name == trait_name => Some((format!("orbitals[{oi}].traits[{ti}]"), td)),
+            _ => None,
+        })
+    }) else {
+        return Ok(None);
+    };
+    let scope = |pointer: &str| -> anyhow::Result<(usize, usize)> {
+        let (span, exact) = map.lookup_detailed(pointer).ok_or_else(|| anyhow::anyhow!("{pointer} of `{trait_name}` has no source span"))?;
+        let range = orbital_lolo::source_map::source_scope_range(&text, span).filter(|_| exact).ok_or_else(|| anyhow::anyhow!("{pointer} of `{trait_name}` has no authored span"))?;
+        Ok((span.line as usize, range.end_line as usize))
+    };
+    let (first, last) = scope(&base)?;
+    let lines: Vec<&str> = text.lines().collect();
+    let body = lines.get(first - 1..last).ok_or_else(|| anyhow::anyhow!("the span of `{trait_name}` lies outside {}", path.display()))?;
+    let indent = body.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+    let dedented: Vec<&str> = body.iter().map(|l| l.get(indent..).unwrap_or("")).collect();
+    let transitions = (0..declared.state_machine.transitions.len())
+        .map(|index| {
+            let (start, end) = scope(&format!("{base}.stateMachine.transitions[{index}]"))?;
+            Ok(orbital_lolo::unlower::TransitionLines { index, start: start - first + 1, end: end - first + 1 })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(Some(orbital_lolo::unlower::PrintedTrait { text: dedented.join("\n"), transitions }))
+}
+
 fn describe_trait(value: Option<Value>, behavior: &str, trait_name: &str, from: Option<&Path>) -> anyhow::Result<Value> {
     let resolved = resolve_from(behavior, from)?;
     let entry = resolved_program(&resolved, behavior)?;
@@ -510,7 +547,10 @@ fn describe_trait(value: Option<Value>, behavior: &str, trait_name: &str, from: 
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let source = Some(orbital_lolo::unlower::print_trait(td).map_err(|e| anyhow::anyhow!("cannot print `{trait_name}`: {e}"))?);
+    let source = Some(match authored_trait(&resolved.path, trait_name)? {
+        Some(authored) => authored,
+        None => orbital_lolo::unlower::print_trait(td).map_err(|e| anyhow::anyhow!("cannot print `{trait_name}`: {e}"))?,
+    });
     let value = value.unwrap_or_else(|| serde_json::json!({ "behavior": canonical_name(&resolved, behavior), "trait": trait_name }));
     Ok(serde_json::to_value(TraitDescription {
         value,
@@ -581,6 +621,30 @@ mod tests {
         );
         std::fs::write(&path, program).unwrap();
         serde_json::to_value(describe_behavior(&path.display().to_string(), None).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_traits_source_is_the_authored_text_with_its_transition_lines() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = dir.path().join("counter.lolo");
+        let authored = "app Counter [version: \"1.0.0\"]\n\norbital CounterOrbital {\n  entity Counter [runtime] {\n    id : string!\n  }\n\n  trait Tally -> Counter {\n    initial: idle\n\n    state idle {\n      INIT -> idle\n        (set   @entity.id   \"x\")\n    }\n  }\n}\n";
+        std::fs::write(&path, authored).unwrap();
+        let printed = authored_trait(&path, "Tally");
+        let printed = printed.expect("the file lowers").expect("the trait is declared inline");
+        assert!(printed.text.contains("(set   @entity.id   \"x\")"), "the authored spacing is kept: {}", printed.text);
+        assert!(printed.text.starts_with("trait Tally"), "{}", printed.text);
+        let lines: Vec<&str> = printed.text.lines().collect();
+        let t = &printed.transitions[0];
+        assert!(lines[t.start - 1].contains("INIT"), "{lines:?} {t:?}");
+        assert!(lines[t.end - 1].contains("@entity.id"), "{lines:?} {t:?}");
+    }
+
+    #[test]
+    fn control_a_trait_the_file_does_not_declare_has_no_authored_text() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = dir.path().join("empty.orb");
+        std::fs::write(&path, "{}").unwrap();
+        assert!(authored_trait(&path, "Tally").unwrap().is_none());
     }
 
     #[test]
