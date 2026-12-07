@@ -566,8 +566,51 @@ fn describe_trait(value: Option<Value>, behavior: &str, trait_name: &str, from: 
     })?)
 }
 
-/// The description a target asks for; a relative trait value resolves from the program file `from`.
+thread_local! {
+    static DESCRIBING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct Describing;
+
+impl Describing {
+    fn enter(key: String) -> anyhow::Result<Self> {
+        DESCRIBING.with(|active| {
+            let mut active = active.borrow_mut();
+            if active.contains(&key) {
+                anyhow::bail!("ORB_DESCRIBE_CYCLE: `{key}` is described while its own description is being built (a trait that describes its own behavior); describe a different behavior or take the fact from the declaration");
+            }
+            active.push(key);
+            Ok(Describing)
+        })
+    }
+}
+
+impl Drop for Describing {
+    fn drop(&mut self) {
+        DESCRIBING.with(|active| {
+            active.borrow_mut().pop();
+        });
+    }
+}
+
+fn describe_key(target: &DescribeTarget) -> String {
+    match target {
+        DescribeTarget::Value(value) => {
+            let part = |k: &str| value.get(k).and_then(Value::as_str).unwrap_or_default();
+            format!("{}:{}:{}", part("behavior"), part("orbital"), part("trait"))
+        }
+        DescribeTarget::Spec(spec) => spec.clone(),
+    }
+}
+
+/// The description a target asks for; a relative trait value resolves from the program file `from`. A describe reached
+/// while the same target is being described is refused with `ORB_DESCRIBE_CYCLE`, as a circular `uses` is.
 pub(crate) fn describe(target: DescribeTarget, from: Option<&Path>) -> anyhow::Result<Value> {
+    let _guard = Describing::enter(describe_key(&target))?;
+    describe_unguarded(target, from)
+}
+
+fn describe_unguarded(target: DescribeTarget, from: Option<&Path>) -> anyhow::Result<Value> {
     let (value, behavior, trait_name) = match target {
         DescribeTarget::Value(value) => {
             let field = |k: &str| {
@@ -621,6 +664,21 @@ mod tests {
         );
         std::fs::write(&path, program).unwrap();
         serde_json::to_value(describe_behavior(&path.display().to_string(), None).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_describe_reached_while_the_same_target_is_described_is_refused_with_a_code() {
+        let target = || DescribeTarget::Value(serde_json::json!({ "behavior": "self-describing", "trait": "Journey" }));
+        let _outer = Describing::enter(describe_key(&target())).expect("the first description of a target proceeds");
+        let error = describe(target(), None).unwrap_err().to_string();
+        assert!(error.starts_with("ORB_DESCRIBE_CYCLE"), "{error}");
+    }
+
+    #[test]
+    fn control_a_target_described_again_after_the_first_finished_is_not_a_cycle() {
+        let key = describe_key(&DescribeTarget::Spec("std/std-door".to_string()));
+        drop(Describing::enter(key.clone()).unwrap());
+        assert!(Describing::enter(key).is_ok());
     }
 
     #[test]

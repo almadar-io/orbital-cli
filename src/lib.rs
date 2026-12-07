@@ -176,6 +176,9 @@ pub fn run() -> anyhow::Result<()> {
     }
     let _ = orbital_core::language_data::register_host_release(env!("CARGO_PKG_VERSION"));
     let (log, args) = utils::terminal::split_log_args(&raw)?;
+    if log.immutable_packages {
+        declare_immutable_packages()?;
+    }
     let terminal = utils::terminal::init(&log);
     orbital_compiler::loader::register_source_lowerer(|path, _, _| lower_lolo_file(path));
     orbital_compiler::phases::reflect::register_trait_describer(describe_trait_value);
@@ -198,6 +201,19 @@ pub fn run() -> anyhow::Result<()> {
             None => Err(e),
         },
     }
+}
+
+/// `--immutable-packages`: the installed package roots (this directory's and the user store's) are declared unchanging for the run.
+fn declare_immutable_packages() -> anyhow::Result<()> {
+    let cwd = std::env::current_dir()?;
+    let mut roots = Vec::new();
+    for package in commands::program_host::discover_packages(&cwd)? {
+        if let Ok(canonical) = package.root.canonicalize() {
+            roots.push(canonical);
+        }
+        roots.push(package.root);
+    }
+    orbital_core::read_set::declare_immutable_roots(roots).map_err(|_| anyhow::anyhow!("the immutable package roots were already declared"))
 }
 
 /// Run the command `args` names and answer its exit code.

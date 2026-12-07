@@ -217,9 +217,10 @@ fn lower_prints_one_ndjson_line_per_file_in_order_with_per_file_errors() {
         .current_dir(p.path())
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a file that does not lower exits 1 after every line: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
@@ -256,9 +257,10 @@ fn lower_keeps_input_order_across_many_files() {
         .current_dir(p.path())
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a file that does not lower exits 1 after every line: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
