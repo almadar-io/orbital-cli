@@ -2,7 +2,7 @@
 name = "orbital-cli"
 version.workspace = true
 edition = "2021"
-license = "MIT"
+license = "FSL-1.1-ALv2"
 description = "Command-line interface for Orbital compiler and tools"
 
 [lib]
