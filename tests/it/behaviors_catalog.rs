@@ -554,7 +554,7 @@ orbital Probe {
     anchor : string = ""
     done : boolean = false
   }
-  trait ProbeDriver -> ProbeRun [optimistic] {
+  trait ProbeDriver -> ProbeRun {
     initial: idle
     state idle {
       INIT -> idle
