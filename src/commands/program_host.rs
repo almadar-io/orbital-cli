@@ -2554,7 +2554,7 @@ orbital O {
         assert_eq!(answer["program"], orbital_core::json_value::program_from_json::<serde_json::Value>(expected.as_bytes()).unwrap());
     }
 
-    const OWNERS: &str = "app owners-read [\n  version: \"1.0.0\"\n]\n\norbital Shop {\n  entity Cart [runtime] {\n    id : string!\n  }\n\n  trait View -> Cart {\n    initial: idle\n    state idle {\n      GO -> idle\n        (emit ASK { })\n    }\n    emits {\n      ASK -> external { }\n    }\n  }\n\n  trait Desk -> Cart [program] {\n    initial: idle\n    state idle {\n      INIT -> booted\n        (emit WORK { key: \"r1\" })\n      ASK -> idle\n        (emit WORK { key: \"r1\" })\n    }\n    state booted {\n      INIT -> booted\n      ASK -> booted\n    }\n    emits {\n      WORK -> external { key : string! }\n    }\n    listens {\n      View.ASK -> ASK\n    }\n  }\n\n  trait Line -> Cart {\n    initial: idle\n    state idle {\n      WORK -> idle\n    }\n    listens {\n      Desk.WORK -> WORK per @payload.key\n    }\n  }\n\n  page boot as Back -> Desk, Line\n  page \"/\" as Home -> View\n}\n";
+    const OWNERS: &str = "app owners-read [\n  version: \"1.0.0\"\n]\n\norbital Shop {\n  entity Cart [runtime] {\n    id : string!\n  }\n\n  trait View -> Cart {\n    initial: idle\n    state idle {\n      GO -> idle\n        (emit ASK { })\n    }\n    emits {\n      ASK -> external { }\n    }\n  }\n\n  trait Desk -> Cart {\n    initial: idle\n    state idle {\n      INIT -> booted\n        (emit WORK { key: \"r1\" })\n      ASK -> idle\n        (emit WORK { key: \"r1\" })\n    }\n    state booted {\n      INIT -> booted\n      ASK -> booted\n    }\n    emits {\n      WORK -> external { key : string! }\n    }\n    listens {\n      View.ASK -> ASK\n    }\n  }\n\n  trait Line -> Cart {\n    initial: idle\n    state idle {\n      WORK -> idle\n    }\n    listens {\n      Desk.WORK -> WORK per @payload.key\n    }\n  }\n\n  page boot as Back -> Desk, Line\n  page \"/\" as Home -> View\n}\n";
 
     // P-058 owner ruling 2026-12-01: the lint index reads each trait's owner class and the delivery edges from the kernel.
     #[test]
@@ -4686,7 +4686,7 @@ orbital O {
                 { "name": "Panel", "linkedEntity": "Obj", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "button", "label": "Go", "action": "GO" }]] },
                     { "from": "idle", "to": "idle", "event": "GO", "effects": [["set", "@entity.went", "go"]] }] } },
-                { "name": "Signer", "owner": "program", "linkedEntity": "Obj", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "name": "Signer", "linkedEntity": "Obj", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "SIGN", "effects": [["set", "@entity.went", "signed"]] }] } }],
             "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Panel" }] }, { "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Signer" }] }]
         }] }))
