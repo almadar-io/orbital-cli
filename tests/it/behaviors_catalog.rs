@@ -226,7 +226,8 @@ fn catalog_decodes_int8_vectors_and_shapes_entries() {
     assert_close(&e["vectors"]["description"], &decoded(&CARD_VECTOR));
     assert_close(&e["vectors"]["capabilities"], &decoded(&CAPABILITY_VECTOR));
     let keys: Vec<&String> = e.as_object().unwrap().keys().collect();
-    assert!(keys.len() == 11, "strict key set, got {keys:?}");
+    assert_eq!(e["importPath"], e["behavior"]);
+    assert!(keys.len() == 12, "strict key set, got {keys:?}");
 }
 
 #[test]
