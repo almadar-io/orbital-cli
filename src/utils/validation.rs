@@ -386,6 +386,29 @@ mod tests {
 
         let control = validation_report(&fixture("composed-entity-knob-set.lolo"), None, None, false, &[]).expect("report");
         assert!(control.valid, "control: the knob set to an entity of the program validates: {:?}", control.errors);
+
+        let id_ref = |orbital: &str| ProgramFinding {
+            code: "ORB_ID_UNKNOWN_REF".into(),
+            path: format!("orbitals[0 ({orbital})].traits[1].entityRefIds[StatsRow]"),
+            message: "id matches no arena node nor ledger entry".into(),
+            suggestion: String::new(),
+            severity: FindingSeverity::Error,
+            valid_values: None,
+            entity: None,
+            field: None,
+        };
+        let with_lint = validation_report(&fixture("composed-entity-knob-unset.lolo"), None, None, false, &[id_ref("PlantCareOrbital")]).expect("report");
+        let lint_errors = with_lint.errors.expect("errors");
+        assert_eq!(lint_errors.len(), 1, "the lint's unknown ref under the unresolved trait follows from the root error: {lint_errors:?}");
+        let bound = validation_report(&fixture("composed-entity-knob-set.lolo"), None, None, false, &[id_ref("PlantCareOrbital")]).expect("report");
+        assert!(
+            bound.errors.unwrap_or_default().iter().any(|e| e.code == "ORB_ID_UNKNOWN_REF"),
+            "control: the same lint finding under a trait whose entity setting resolves is reported"
+        );
+
+        let unset = validation_report(&fixture("composed-entity-knob-empty.lolo"), None, None, false, &[]).expect("report");
+        let unbound = unset.errors.unwrap_or_default().into_iter().filter(|e| e.message.contains("which this program does not declare")).collect::<Vec<_>>();
+        assert!(unbound.is_empty(), "control: a knob left at the atom's empty default names no entity: {unbound:?}");
     }
 
     #[test]
