@@ -375,6 +375,20 @@ mod tests {
     }
 
     #[test]
+    fn a_composed_trait_whose_entity_knob_names_no_entity_of_the_program_is_one_error() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let fixture = |name: &str| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+        let report = validation_report(&fixture("composed-entity-knob-unset.lolo"), None, None, false, &[]).expect("report");
+        let errors = report.errors.expect("errors");
+        assert_eq!(errors.len(), 1, "one root error, none from inside the composed body: {errors:?}");
+        assert_eq!(errors[0].code, "ORB_T_CONFIG_SHAPE_MISMATCH", "{errors:?}");
+        assert!(errors[0].message.contains("rowEntity") && errors[0].message.contains("StatsRow"), "{}", errors[0].message);
+
+        let control = validation_report(&fixture("composed-entity-knob-set.lolo"), None, None, false, &[]).expect("report");
+        assert!(control.valid, "control: the knob set to an entity of the program validates: {:?}", control.errors);
+    }
+
+    #[test]
     fn a_program_that_does_not_parse_carries_its_span() {
         let path = std::env::temp_dir().join(format!("orb-validation-{}-unparseable.lolo", std::process::id()));
         std::fs::write(&path, "app probe [ this does not parse").unwrap();

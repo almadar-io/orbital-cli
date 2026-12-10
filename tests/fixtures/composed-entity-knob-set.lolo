@@ -1,0 +1,58 @@
+app plant-care [
+  version: "1.0.0",
+  description: "plant-care — a plant care list with watering status tracking and headline figures."
+]
+
+orbital PlantCareOrbital {
+  entity Plant [persistent: plant_care_plants, browser] {
+    @create none "A program that holds these rows signs no one in, so any visitor may create them."
+    @read none "This program declares no identity entity, so it has no signed-in viewer to scope reads to: every visitor may read these rows."
+    id : string!
+    name : string!
+    room : string!
+    status : "thirsty" | "ok" | "overwatered" = "ok"
+    instances [
+      { id: "P-1", name: "Monstera", room: "Living room", status: "thirsty" },
+      { id: "P-2", name: "Fiddle leaf fig", room: "Bedroom", status: "ok" },
+      { id: "P-3", name: "Snake plant", room: "Office", status: "overwatered" }
+    ]
+  }
+
+  entity PlantCareView [runtime] {
+    id : string!
+  }
+
+  uses Browse from "std/behaviors/std-browse"
+  uses StatBand from "std/behaviors/std-stats"
+
+  trait PlantList = Browse.traits.BrowseItemBrowse -> Plant {
+    config {
+      browseLook: feed
+      bodySearch: false
+      fields: [
+        { name: name, label: "Plant", variant: h4 },
+        { name: room, label: "Room", variant: body },
+        { name: status, label: "Status", variant: badge, labels: { thirsty: "Thirsty", ok: "OK", overwatered: "Overwatered" } }
+      ]
+    }
+  }
+
+  trait PlantStats = StatBand.traits.StatsItemStats -> PlantCareView {
+    config {
+      rowEntity: Plant
+      statsLook: kpi-tiles
+      metrics: [{ aggregation: count, label: "Plants" }]
+    }
+  }
+
+  trait PlantCarePage -> PlantCareView [client] {
+    initial: idle
+
+    state idle {
+      INIT -> idle
+        (render-ui main { type: stack, direction: vertical, gap: lg, children: [@trait.PlantStats, @trait.PlantList] })
+    }
+  }
+
+  page "/plants" -> PlantCarePage
+}

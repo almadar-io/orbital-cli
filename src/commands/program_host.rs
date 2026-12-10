@@ -1604,6 +1604,7 @@ impl ProgramHost {
                     "level": r.row.level,
                     "description": r.row.description,
                     "capabilities": r.row.capabilities.as_deref().into_iter().flat_map(|s| s.split(',')).map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>(),
+                    "importPath": orbital_lolo::registry::import_path(&r.prefix, &r.row.name),
                     "value": { "behavior": key },
                     "vectors": {},
                     "model": "",
@@ -3972,6 +3973,20 @@ orbital O {
         assert!(ProgramHost::catalog(Some(&none), None).is_err(), "control: no paths fails");
         let bad = from_json(serde_json::json!({ "paths": ["almadar-std/ml/organisms"], "exposure": ["nope"] })).unwrap();
         assert!(ProgramHost::catalog(Some(&bad), None).is_err(), "control: an unknown exposure fails");
+    }
+
+    #[test]
+    fn a_catalog_row_carries_the_path_a_uses_line_imports_it_by() {
+        let scope = from_json(serde_json::json!({ "paths": ["almadar-std/dev/atoms"] })).unwrap();
+        let lean = from_json(serde_json::json!({ "traits": false })).unwrap();
+        let rows = json(&ProgramHost::catalog(Some(&scope), Some(&lean)).unwrap());
+        let rows = rows.as_array().unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            let key = row["behavior"].as_str().unwrap();
+            let name = key.strip_prefix("almadar-std/").expect("a std row");
+            assert_eq!(row["importPath"], format!("std/behaviors/{name}"), "row {key}");
+        }
     }
 
     #[test]
