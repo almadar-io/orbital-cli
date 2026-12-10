@@ -43,7 +43,14 @@ pub(crate) fn source_findings(content: &str) -> Vec<Finding> {
             Some("`orb format --write <file>` rewrites the header into the bracket form".to_string()),
         ));
     }
-    if program.app.description.as_deref().map_or(true, |d| d.trim().is_empty()) {
+    if program.app.name.is_empty() {
+        findings.push(Finding::new(
+            "ORB_L_APP_HEADER_DESCRIPTION_MISSING".to_string(),
+            format!("app:{}", program.app.span.line),
+            "the file has no app header, so it declares no `description:`; a program starts with `app NAME [ version: \"1.0.0\", description: \"…\" ]` before its orbitals".to_string(),
+            Some("add the app header as the file's first line; `orb reference appheader` shows its syntax".to_string()),
+        ));
+    } else if program.app.description.as_deref().is_none_or(|d| d.trim().is_empty()) {
         findings.push(Finding::new(
             "ORB_L_APP_HEADER_DESCRIPTION_MISSING".to_string(),
             format!("app:{}", program.app.span.line),
@@ -355,6 +362,16 @@ mod tests {
         let bare: Vec<String> = source_findings(&format!("app Foo\n{BODY}")).into_iter().map(|f| f.code).collect();
         assert_eq!(bare, vec!["ORB_L_APP_HEADER_DESCRIPTION_MISSING".to_string()], "a header with no description is reported, and only that");
         assert!(source_findings("{\"name\":\"Foo\",\"orbitals\":[]}").is_empty());
+    }
+
+    #[test]
+    fn a_file_with_no_app_header_is_told_to_start_with_one() {
+        let found = source_findings(BODY);
+        assert_eq!(found.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(), vec!["ORB_L_APP_HEADER_DESCRIPTION_MISSING"]);
+        assert!(found[0].message.starts_with("the file has no app header"), "{}", found[0].message);
+        assert!(found[0].suggestion.as_deref().unwrap_or("").contains("orb reference appheader"), "{:?}", found[0].suggestion);
+        let bare = source_findings(&format!("app Foo\n{BODY}"));
+        assert!(bare[0].message.starts_with("the app header declares no `description:`"), "control: a header without a description keeps its own wording");
     }
 
     #[test]
