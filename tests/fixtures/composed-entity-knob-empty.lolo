@@ -1,0 +1,21 @@
+app plant-care [
+  version: "1.0.0",
+  description: "plant-care — a plant list whose cascade gate leaves its parent entity knob at the atom's empty default."
+]
+
+orbital PlantCareOrbital {
+  entity Plant [persistent: plant_care_plants, browser] {
+    @create none "A program that holds these rows signs no one in, so any visitor may create them."
+    @read none "This program declares no identity entity, so it has no signed-in viewer to scope reads to: every visitor may read these rows."
+    id : string!
+    name : string!
+  }
+
+  uses Cascade from "std/behaviors/std-cascade-on-delete"
+
+  trait PlantCascade = Cascade.traits.CascadeOnDeleteGate -> Plant {
+    config {
+      dependentEntity: Plant
+    }
+  }
+}

@@ -43,7 +43,14 @@ pub(crate) fn source_findings(content: &str) -> Vec<Finding> {
             Some("`orb format --write <file>` rewrites the header into the bracket form".to_string()),
         ));
     }
-    if program.app.description.as_deref().map_or(true, |d| d.trim().is_empty()) {
+    if program.app.name.is_empty() {
+        findings.push(Finding::new(
+            "ORB_L_APP_HEADER_DESCRIPTION_MISSING".to_string(),
+            format!("app:{}", program.app.span.line),
+            "the file has no app header, so it declares no `description:`; a program starts with `app NAME [ version: \"1.0.0\", description: \"…\" ]` before its orbitals".to_string(),
+            Some("add the app header as the file's first line; `orb reference appheader` shows its syntax".to_string()),
+        ));
+    } else if program.app.description.as_deref().is_none_or(|d| d.trim().is_empty()) {
         findings.push(Finding::new(
             "ORB_L_APP_HEADER_DESCRIPTION_MISSING".to_string(),
             format!("app:{}", program.app.span.line),
@@ -355,6 +362,53 @@ mod tests {
         let bare: Vec<String> = source_findings(&format!("app Foo\n{BODY}")).into_iter().map(|f| f.code).collect();
         assert_eq!(bare, vec!["ORB_L_APP_HEADER_DESCRIPTION_MISSING".to_string()], "a header with no description is reported, and only that");
         assert!(source_findings("{\"name\":\"Foo\",\"orbitals\":[]}").is_empty());
+    }
+
+    #[test]
+    fn a_file_with_no_app_header_is_told_to_start_with_one() {
+        let found = source_findings(BODY);
+        assert_eq!(found.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(), vec!["ORB_L_APP_HEADER_DESCRIPTION_MISSING"]);
+        assert!(found[0].message.starts_with("the file has no app header"), "{}", found[0].message);
+        assert!(found[0].suggestion.as_deref().unwrap_or("").contains("orb reference appheader"), "{:?}", found[0].suggestion);
+        let bare = source_findings(&format!("app Foo\n{BODY}"));
+        assert!(bare[0].message.starts_with("the app header declares no `description:`"), "control: a header without a description keeps its own wording");
+    }
+
+    #[test]
+    fn a_composed_trait_whose_entity_knob_names_no_entity_of_the_program_is_one_error() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let fixture = |name: &str| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+        let report = validation_report(&fixture("composed-entity-knob-unset.lolo"), None, None, false, &[]).expect("report");
+        let errors = report.errors.expect("errors");
+        assert_eq!(errors.len(), 1, "one root error, none from inside the composed body: {errors:?}");
+        assert_eq!(errors[0].code, "ORB_T_CONFIG_SHAPE_MISMATCH", "{errors:?}");
+        assert!(errors[0].message.contains("rowEntity") && errors[0].message.contains("StatsRow"), "{}", errors[0].message);
+
+        let control = validation_report(&fixture("composed-entity-knob-set.lolo"), None, None, false, &[]).expect("report");
+        assert!(control.valid, "control: the knob set to an entity of the program validates: {:?}", control.errors);
+
+        let id_ref = |orbital: &str| ProgramFinding {
+            code: "ORB_ID_UNKNOWN_REF".into(),
+            path: format!("orbitals[0 ({orbital})].traits[1].entityRefIds[StatsRow]"),
+            message: "id matches no arena node nor ledger entry".into(),
+            suggestion: String::new(),
+            severity: FindingSeverity::Error,
+            valid_values: None,
+            entity: None,
+            field: None,
+        };
+        let with_lint = validation_report(&fixture("composed-entity-knob-unset.lolo"), None, None, false, &[id_ref("PlantCareOrbital")]).expect("report");
+        let lint_errors = with_lint.errors.expect("errors");
+        assert_eq!(lint_errors.len(), 1, "the lint's unknown ref under the unresolved trait follows from the root error: {lint_errors:?}");
+        let bound = validation_report(&fixture("composed-entity-knob-set.lolo"), None, None, false, &[id_ref("PlantCareOrbital")]).expect("report");
+        assert!(
+            bound.errors.unwrap_or_default().iter().any(|e| e.code == "ORB_ID_UNKNOWN_REF"),
+            "control: the same lint finding under a trait whose entity setting resolves is reported"
+        );
+
+        let unset = validation_report(&fixture("composed-entity-knob-empty.lolo"), None, None, false, &[]).expect("report");
+        let unbound = unset.errors.unwrap_or_default().into_iter().filter(|e| e.message.contains("which this program does not declare")).collect::<Vec<_>>();
+        assert!(unbound.is_empty(), "control: a knob left at the atom's empty default names no entity: {unbound:?}");
     }
 
     #[test]
