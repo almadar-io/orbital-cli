@@ -109,6 +109,32 @@ fn program_file(
     Ok(program)
 }
 
+/// The written `.orb` files `orb compile` validates: every one except the lazy children a written program names in
+/// in its `lazyPages` (an `orbRef` is served from the program's folder or a folder above it, within the output), which
+/// were validated whole with that program before the split.
+fn orbs_to_validate(output: &Path, files: &[String]) -> Vec<String> {
+    let orbs: Vec<&String> = files.iter().filter(|f| f.ends_with(".orb")).collect();
+    let children: std::collections::HashSet<PathBuf> = orbs
+        .iter()
+        .filter_map(|f| {
+            let path = output.join(f);
+            let program: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+            let dirs: Vec<PathBuf> = path.ancestors().skip(1).take_while(|d| d.starts_with(output)).map(Path::to_path_buf).collect();
+            Some(
+                program
+                    .get("lazyPages")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|p| p.get("orbRef")?.as_str())
+                    .flat_map(|r| dirs.iter().map(move |d| d.join(r)))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+        .collect();
+    orbs.into_iter().filter(|f| !children.contains(&output.join(f))).cloned().collect()
+}
+
 /// `orb compile` writes only programs that pass `orb validate`: the source before anything is generated, then every
 /// `.orb` the shell wrote.
 fn refuse_invalid(program: &Path, source: &Path) -> anyhow::Result<()> {
@@ -205,7 +231,7 @@ pub(crate) fn compile_run(request: CompileRequest) -> anyhow::Result<CompileRepo
         &options,
         shell_options,
     )?;
-    for file in response.files.iter().filter(|f| f.ends_with(".orb")) {
+    for file in orbs_to_validate(output, &response.files) {
         refuse_invalid(&output.join(file), path)?;
     }
     let bundled = fetch_bundled_files(output, &response.files, &fetch_url)?;
@@ -315,7 +341,7 @@ fn compile_mixed(
             &generate_options(leg_mode)?,
             shell_options,
         )?;
-        for file in response.files.iter().filter(|f| f.ends_with(".orb")) {
+        for file in orbs_to_validate(&leg_output, &response.files) {
             refuse_invalid(&leg_output.join(file), path)?;
         }
         total_files += response.files.len();
@@ -404,6 +430,27 @@ mod tests {
         assert!(
             paths.iter().all(|p| !p.exists()),
             "a finished run leaves its scratch behind"
+        );
+    }
+
+    #[test]
+    fn g_cross_732_a_lazy_child_a_written_program_names_is_not_validated_on_its_own() {
+        let root = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(root.path().join("public/lazy")).unwrap();
+        std::fs::create_dir_all(root.path().join("public/assets")).unwrap();
+        std::fs::write(
+            root.path().join("public/assets/program.orb"),
+            r#"{"name":"app","orbitals":[],"lazyPages":[{"path":"/late","orbital":"Late","orbRef":"lazy/Late.orb"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("public/lazy/Late.orb"), "{}").unwrap();
+        std::fs::write(root.path().join("public/lazy/Other.orb"), "{}").unwrap();
+        let files: Vec<String> = ["public/assets/program.orb", "public/lazy/Late.orb", "public/lazy/Other.orb"].map(String::from).to_vec();
+        let checked = orbs_to_validate(root.path(), &files);
+        assert_eq!(
+            checked,
+            vec!["public/assets/program.orb".to_string(), "public/lazy/Other.orb".to_string()],
+            "the named child was validated whole with its program; control: a file no program names is still checked"
         );
     }
 
