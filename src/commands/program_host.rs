@@ -2079,7 +2079,13 @@ impl ProgramHost {
                 return Err(failure(format!(
                     "{op}: a request's now must be a number (ms since the epoch)"
                 )));
-            }            if r.get("answers").is_some_and(|a| !a.is_array()) {
+            }
+            if r.get("held").is_some_and(|h| !h.is_object()) {
+                return Err(failure(format!(
+                    "{op}: a request's held must be an object of entity name to rows"
+                )));
+            }
+            if r.get("answers").is_some_and(|a| !a.is_array()) {
                 return Err(failure(format!(
                     "{op}: a request's answers must be a list of host answers"
                 )));
@@ -2092,7 +2098,7 @@ impl ProgramHost {
                 "event": field("event").unwrap_or(serde_json::Value::Null),
                 "payload": field("payload").unwrap_or(serde_json::json!({})),
             });
-            for key in ["from", "entity", "config", "now", "settleMs", "identity", "session", "credentials", "answers", "client"] {
+            for key in ["from", "entity", "config", "now", "settleMs", "identity", "session", "credentials", "answers", "client", "held"] {
                 if let Some(v) = field(key) {
                     step[key] = v;
                 }
