@@ -118,7 +118,7 @@ fn orbs_to_validate(output: &Path, files: &[String]) -> Vec<String> {
         .iter()
         .filter_map(|f| {
             let path = output.join(f);
-            let program: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+            let program: serde_json::Value = orbital_core::json_value::from_json_str(&std::fs::read_to_string(&path).ok()?).ok()?;
             let dirs: Vec<PathBuf> = path.ancestors().skip(1).take_while(|d| d.starts_with(output)).map(Path::to_path_buf).collect();
             Some(
                 program

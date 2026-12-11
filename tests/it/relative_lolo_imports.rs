@@ -132,8 +132,9 @@ fn lazy_child_findings(report: &serde_json::Value) -> Vec<String> {
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|e| e["code"] == "ORB_P_INVALID_PATH")
         .filter_map(|e| e["path"].as_str())
-        .filter(|p| p.starts_with("lazy[Kid]."))
+        .filter(|p| p.starts_with("orbitals[1]."))
         .map(str::to_string)
         .collect()
 }
@@ -150,7 +151,7 @@ fn a_lazy_childs_lint_finding_is_reported_under_its_orbital() {
     let report = validate_json(&dir.join("main.lolo"));
     assert_eq!(
         lazy_child_findings(&report),
-        vec!["lazy[Kid].orbitals[0].pages[0].path".to_string(); 2],
+        vec!["orbitals[1].pages[0].path".to_string(); 2],
         "the page-path lint runs on the lazy child: {report:#}"
     );
 }

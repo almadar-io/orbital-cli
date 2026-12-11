@@ -1001,9 +1001,141 @@ fn copy_web_client(built: Option<&Path>, output: &Path, shell_origin: Option<&st
             }
             None => lay_out(built, &target, None, None),
         })
-        .and_then(|()| copy(&public, &target, false).map_err(|e| e.to_string()));
+        .and_then(|()| copy(&public, &target, false).map_err(|e| e.to_string()))
+        .and_then(|()| page_with_declared_loader(&target));
     copied.map_err(|e| failure(format!("program/eval: laying out the web client in {}: {e}", target.display())))?;
     Ok(target)
+}
+
+/// The `loading-state` (`untilReady`) a trait's INIT renders, as the trait `{ orbital trait, initial state }` that declares it.
+fn declared_loader_trait(schema: &serde_json::Value) -> Option<(String, String)> {
+    fn is_loader(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Object(o) => {
+                (o.get("type").and_then(serde_json::Value::as_str) == Some("loading-state") && o.get("untilReady") == Some(&serde_json::Value::Bool(true)))
+                    || o.values().any(is_loader)
+            }
+            serde_json::Value::Array(a) => a.iter().any(is_loader),
+            _ => false,
+        }
+    }
+    schema.get("orbitals")?.as_array()?.iter().flat_map(|o| o.get("traits").and_then(serde_json::Value::as_array).into_iter().flatten()).find_map(|t| {
+        let machine = t.get("stateMachine")?;
+        let declares = machine.get("transitions")?.as_array()?.iter().any(|tr| tr.get("event").and_then(serde_json::Value::as_str) == Some("INIT") && tr.get("effects").is_some_and(is_loader));
+        let initial = machine.get("states")?.as_array()?.iter().find(|s| s.get("isInitial") == Some(&serde_json::Value::Bool(true)))?;
+        declares.then(|| Some((t.get("name")?.as_str()?.to_string(), initial.get("name")?.as_str()?.to_string()))).flatten()
+    })
+}
+
+/// The program's declared boot loader (G-CROSS-1056), written as `packages/client/public/boot-loader.html` before the web
+/// client is copied: the kernel evaluates the loader trait's INIT render (messages in the program's default locale), and
+/// the shell's `boot-loader.mjs` only draws what it resolved. A program that declares no loader gets no file.
+fn write_declared_boot_loader(path: &Path, source: &Path, output: &Path, web_client: Option<&Path>) -> Result<(), SubstrateFailure> {
+    let op = "program/eval";
+    let schema = resolve_with_step_config_at(path, source, &[]).map_err(|e| failure(format!("{op}: the declared boot loader: {e}")))?;
+    let json = serde_json::to_value(&schema).map_err(|e| failure(format!("{op}: the declared boot loader: {e}")))?;
+    if let Some(name) = json.get("site").and_then(|s| s.get("name")).and_then(serde_json::Value::as_str) {
+        let public = output.join("packages/client/public");
+        std::fs::create_dir_all(&public).map_err(|e| failure(format!("{op}: the declared title: {e}")))?;
+        std::fs::write(public.join("boot-title.txt"), name).map_err(|e| failure(format!("{op}: the declared title: {e}")))?;
+    }
+    let Some((trait_name, initial)) = declared_loader_trait(&json) else { return Ok(()) };
+    let locale = json
+        .get("locales")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|l| l.first())
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let locale = locale.as_deref();
+    let target = crate::utils::desktop::target().map_err(|e| failure(format!("{op}: the declared boot loader: {e}")))?;
+    let slots = orbital_core::client::render_probe::played_render_facts(
+        &schema,
+        &trait_name,
+        &initial,
+        None,
+        None,
+        "INIT",
+        orbital_core::Value::Null,
+        &target,
+        true,
+        &[],
+        locale,
+        |s, _| orbital_core::client::render_probe::probe_kernel(s),
+    )
+    .map_err(|e| failure(format!("{op}: the declared boot loader {trait_name}: {e}")))?;
+    let props = slots
+        .iter()
+        .filter(|s| s.source_trait == trait_name)
+        .filter_map(|s| s.props.as_ref())
+        .find(|p| p.get("type").and_then(serde_json::Value::as_str) == Some("loading-state") && p.get("untilReady") == Some(&serde_json::Value::Bool(true)))
+        .ok_or_else(|| failure(format!("{op}: the boot loader trait {trait_name} rendered no loading-state untilReady on INIT")))?;
+    let script = web_client
+        .map(|dir| dir.join("boot-loader.mjs"))
+        .filter(|file| file.is_file())
+        .ok_or_else(|| failure(format!("{op}: the declared boot loader needs the shell's shipped boot-loader.mjs, which this web client does not hold: rebuild it with `build-web-client.mjs`")))?;
+    let scratch = Scratch::new("almadar-boot-loader")?;
+    let props_file = scratch.write("loader.json", &props.to_string())?;
+    let public = output.join("packages/client/public");
+    let ran = std::process::Command::new("node")
+        .arg(&script)
+        .arg("--props")
+        .arg(&props_file)
+        .arg("--out")
+        .arg(&public)
+        .output()
+        .map_err(|e| failure(format!("{op}: the declared boot loader: running node: {e}")))?;
+    if !ran.status.success() {
+        return Err(failure(format!("{op}: the declared boot loader: {}", String::from_utf8_lossy(&ran.stderr).trim())));
+    }
+    Ok(())
+}
+
+/// The program's declared boot loader (`boot-loader.html`, drawn by the shell's own LoadingState) and declared title
+/// (`boot-title.txt`, its `site.name`), written beside its runtime files, are put into every page of the web client, so the
+/// box's first byte already paints the loader under the program's own title (G-CROSS-1056). A program that declares
+/// neither has no such files and its pages stay as built.
+fn page_with_declared_loader(target: &Path) -> Result<(), String> {
+    let loader_file = target.join("boot-loader.html");
+    let title_file = target.join("boot-title.txt");
+    let read = |file: &Path| -> Result<Option<String>, String> {
+        file.is_file().then(|| std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))).transpose()
+    };
+    let (loader, title) = (read(&loader_file)?, read(&title_file)?);
+    if loader.is_none() && title.is_none() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(target).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|ext| ext == "html") && path != loader_file {
+            let mut page = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if let Some(title) = &title {
+                page = html_with_declared_title(&page, title.trim());
+            }
+            if let Some(loader) = &loader {
+                page = html_with_declared_loader(&page, loader).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            std::fs::write(&path, page).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    if title_file.is_file() {
+        std::fs::remove_file(&title_file).map_err(|e| format!("{}: {e}", title_file.display()))?;
+    }
+    Ok(())
+}
+
+/// `html` with the text of its `<title>` replaced by the program's declared `title`.
+fn html_with_declared_title(html: &str, title: &str) -> String {
+    let (Some(open), Some(close)) = (html.find("<title>"), html.find("</title>")) else { return html.to_string() };
+    let text = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    format!("{}<title>{text}{}", &html[..open], &html[close..])
+}
+
+/// `html` with `loader` just before its `<div id="root">`, outside the element the client mounts into, so the client's
+/// first render leaves it standing until the live loader arrives.
+fn html_with_declared_loader(html: &str, loader: &str) -> Result<String, String> {
+    const ROOT: &str = "<div id=\"root\">";
+    let at = html.find(ROOT).ok_or_else(|| format!("it has no {ROOT} to put the declared loader before"))?;
+    Ok(format!("{}{}{}", &html[..at], loader.trim(), &html[at..]))
 }
 
 /// A shell build's name: the first 16 hex digits of the SHA-256 of every file under its folders (path, length, bytes, in
@@ -1153,6 +1285,7 @@ fn generate_in_process(options: &serde_json::Value) -> Result<serde_json::Value,
     .map_err(|e| failure(format!("{op}: {e}")))?;
     let web_client = if a.web_client {
         let shell_program = crate::utils::shell_programs::locate(a.shell.program()).map_err(|e| failure(format!("{op}: {e}")))?;
+        write_declared_boot_loader(&a.path, a.source.as_deref().unwrap_or(&a.path), &a.output, shell_program.description.web_client.as_deref())?;
         Some(copy_web_client(shell_program.description.web_client.as_deref(), &a.output, a.shell_origin.as_deref())?)
     } else {
         None
@@ -1264,7 +1397,7 @@ fn without_store_drivers(schema: &mut orbital_core::OrbitalSchema) {
 /// Replays `steps` on the program at `path` (`orb execute --steps`); `live` answers their os/* and http asks on the
 /// native program host instead of leaving keyed ones pending (G-ORB-459).
 /// `keep_states` keeps every trait's state and every executed trait's entity on each step, which only the raw report prints.
-fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool, cost: bool, keep_states: bool, memory_store: bool) -> anyhow::Result<orbital_core::step_replay::StepReport> {
+fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool, cost: bool, keep_states: bool, memory_store: bool, entity_after: bool) -> anyhow::Result<orbital_core::step_replay::StepReport> {
     use orbital_core::runtime::{EntitySource, InMemoryEntityCache, RuntimeKernel};
     use orbital_core::step_replay::{play_steps, replay_dispatch, trait_definitions, with_step_config, StepAnswers, StepClock, StepCredentials};
     let steps = steps.as_array().ok_or_else(|| anyhow::anyhow!("--steps must be a JSON array"))?;
@@ -1311,7 +1444,7 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
         tracing::warn!(target: orbital_core::logging::ns::CLI, "program/step: cost was asked but this orb counts no allocations (no counting allocator), so no step carries a cost");
     }
     let _cost = cost.then(|| orbital_core::runtime::RuntimeKernel::cost_scope());
-    play_steps(kernel, &clock, &credentials, &answers, &defs, steps, live, keep_states, &mut |trait_name, event, payload, settle_ms, session| match &live_host {
+    play_steps(kernel, &clock, &credentials, &answers, &defs, steps, live, keep_states, entity_after, &mut |trait_name, event, payload, settle_ms, session| match &live_host {
         Some((host, _files)) => {
             host.tap_completions();
             let played = host.dispatch(session, trait_name, orbital_core::RUNTIME_SINGLETON, event, payload).map_err(|e| e.to_string());
@@ -2249,10 +2382,15 @@ impl ProgramHost {
                 )))
             }
         };
+        let entity_after = match options.map(to_json).as_ref().and_then(|o| o.get("entityAfter")) {
+            None | Some(serde_json::Value::Null) => !live,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(other) => return Err(failure(format!("{op}: options.entityAfter must be a boolean, not {other}"))),
+        };
         if memory_store && live {
             return Err(failure(format!("{op}: options.store \"memory\" keeps a replay's rows in memory; a live run uses the program's own store")));
         }
-        let report = run_cascade(&path, &source, &steps, live, cost, raw, memory_store)
+        let report = run_cascade(&path, &source, &steps, live, cost, raw, memory_store, entity_after)
         .map_err(|e| failure(format!("{op}: {e}")))?;
         if raw {
             return from_json(serde_json::to_value(report).map_err(|e| failure(format!("{op}: {e}")))?);
@@ -2310,6 +2448,7 @@ impl ProgramHost {
                     target,
                     render_props,
                     &[],
+                    None,
                     |s, _| orbital_core::client::render_probe::probe_kernel(s),
                 )
                 .map_err(|e| failure(format!("{op}: render: {e}")))?;
@@ -2432,6 +2571,10 @@ fn releases_after(op: &str) -> bool {
 }
 
 impl SubstrateHandler for ProgramHost {
+    fn held_bytes(&self) -> u64 {
+        super::dev::resolved_cache_bytes()
+    }
+
     fn run(&self, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure> {
         let answer = self.run_op(op, args);
         if releases_after(op) {
@@ -3465,6 +3608,7 @@ orbital O {
         let gated = |schema: &orbital_core::OrbitalSchema| schema.orbitals[0].os_grants.as_ref().map(|g| g.config_gated.clone()).unwrap_or_default();
         assert!(!gated(cold.schema()).is_empty(), "the inline phase stamps what the knob-gated call needs on the orbital's grants");
         assert_eq!(gated(cold.schema()), gated(&stored), "the stamp survives the stored form");
+        assert!(gated(cold.schema()).iter().all(|g| !g.knobs.is_empty()), "every stamp names the knob it sits behind");
     }
 
     const GATED_ATOM: &str = r#"{ "name": "gated-atom", "version": "1.0.0", "osGrants": { "env": ["COMPOSED_VAR", "NEVER_CALLED"] }, "orbitals": [ { "name": "AtomOrbital",
@@ -3733,6 +3877,54 @@ orbital O {
         assert!(generate_answer(&report, None).get("webClient").is_some_and(serde_json::Value::is_null));
     }
 
+    #[test]
+    fn a_declared_boot_loader_is_in_the_page_the_box_sends_before_the_root() {
+        let shell = tempfile::tempdir().expect("tempdir");
+        let built = shell.path().join("almadar-web-client");
+        std::fs::create_dir_all(&built).unwrap();
+        std::fs::write(built.join("index.html"), "<html><body><div id=\"root\"></div></body></html>").unwrap();
+        let out = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(out.path().join("packages/client/public")).unwrap();
+        std::fs::write(out.path().join("packages/client/public/client.json"), "{}").unwrap();
+        std::fs::write(out.path().join("packages/client/public/boot-loader.html"), "<div data-orb-boot-static=\"\"><div data-orb-loader=\"\"></div></div>\n").unwrap();
+        let copied = copy_web_client(Some(&built), out.path(), None).expect("copies");
+        assert_eq!(
+            std::fs::read_to_string(copied.join("index.html")).unwrap(),
+            "<html><body><div data-orb-boot-static=\"\"><div data-orb-loader=\"\"></div></div><div id=\"root\"></div></body></html>"
+        );
+    }
+
+    #[test]
+    fn the_declared_loader_is_the_trait_whose_init_renders_a_loading_state_until_ready() {
+        let program = |until_ready: bool| serde_json::json!({ "orbitals": [{ "traits": [
+            { "name": "Other", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } },
+            { "name": "Loader", "stateMachine": { "states": [{ "name": "a" }, { "name": "shown", "isInitial": true }], "transitions": [
+                { "from": "shown", "to": "shown", "event": "INIT", "effects": [["when", true, ["render-ui", "center", { "type": "loading-state", "untilReady": until_ready }]]] }] } }] }] });
+        assert_eq!(declared_loader_trait(&program(true)), Some(("Loader".to_string(), "shown".to_string())));
+        assert_eq!(declared_loader_trait(&program(false)), None, "control: a loading-state that is not untilReady is not a boot loader");
+    }
+
+    #[test]
+    fn the_declared_title_replaces_the_page_title_beside_the_loader() {
+        let page = html_with_declared_title("<head><title>Almadar App</title></head>", "Tom & <Co>");
+        assert_eq!(page, "<head><title>Tom &amp; &lt;Co&gt;</title></head>");
+        assert_eq!(html_with_declared_title("<head></head>", "x"), "<head></head>", "control: a page with no title is left as built");
+    }
+
+    #[test]
+    fn control_a_program_with_no_declared_loader_keeps_its_page_and_a_page_with_no_root_is_refused() {
+        let shell = tempfile::tempdir().expect("tempdir");
+        let built = shell.path().join("almadar-web-client");
+        std::fs::create_dir_all(&built).unwrap();
+        std::fs::write(built.join("index.html"), "<html><div id=\"root\"></div></html>").unwrap();
+        let out = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(out.path().join("packages/client/public")).unwrap();
+        std::fs::write(out.path().join("packages/client/public/client.json"), "{}").unwrap();
+        let copied = copy_web_client(Some(&built), out.path(), None).expect("copies");
+        assert_eq!(std::fs::read_to_string(copied.join("index.html")).unwrap(), "<html><div id=\"root\"></div></html>");
+        assert!(html_with_declared_loader("<html></html>", "<div></div>").is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_served_web_client_links_the_shells_assets_and_the_runtime_overlay_never_writes_through() {
@@ -3922,7 +4114,7 @@ orbital O {
         let dir = tempfile::tempdir().expect("tempdir");
         let orb = dir.path().join("program.orb");
         std::fs::write(&orb, json(&program).to_string()).unwrap();
-        let expected = serde_json::to_value(run_cascade(&orb, &orb, &steps, false, false, true, false).expect("execute --steps")).unwrap();
+        let expected = serde_json::to_value(run_cascade(&orb, &orb, &steps, false, false, true, false, true).expect("execute --steps")).unwrap();
         assert_eq!(answer, expected);
         assert_eq!(answer["success"], true, "{answer}");
     }

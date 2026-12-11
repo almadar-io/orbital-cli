@@ -230,11 +230,41 @@ type ResolvedKey = (PathBuf, String);
 #[derive(Default)]
 struct ResolvedCache {
     entries: std::collections::HashMap<ResolvedKey, std::sync::Weak<ResolvedEntry>>,
-    recent: std::collections::VecDeque<std::sync::Arc<ResolvedEntry>>,
+    recent: std::collections::VecDeque<(std::sync::Arc<ResolvedEntry>, u64)>,
 }
 
-/// How many recently resolved programs are kept with no caller holding them.
-const RESOLVED_RECENT: usize = 8;
+/// The bytes the programs kept for a reopen may hold together when `ALMADAR_RESOLVED_CACHE_BYTES` (a deployment's declared
+/// `stackEnv`) does not name another figure.
+const RESOLVED_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
+fn resolved_cache_budget() -> u64 {
+    static BUDGET: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        std::env::var("ALMADAR_RESOLVED_CACHE_BYTES").ok().and_then(|text| text.parse().ok()).unwrap_or(RESOLVED_CACHE_BYTES)
+    });
+    *BUDGET
+}
+
+/// What a resolved program holds, counted as the held walk counts a program.
+fn resolved_entry_bytes(entry: &ResolvedEntry) -> u64 {
+    fn add_pages(held: &mut orbital_core::held::HeldBytes, pages: &[LazyPage]) {
+        for page in pages {
+            held.raw((page.orbital.capacity() + page.orb_ref.capacity() + page.key.as_ref().map_or(0, String::capacity)) as u64);
+            if let Some(schema) = &page.held {
+                held.serialized(schema);
+            }
+            add_pages(held, &page.lazy);
+        }
+    }
+    let mut held = orbital_core::held::HeldBytes::default();
+    held.serialized(&entry.schema);
+    add_pages(&mut held, &entry.lazy);
+    held.bytes()
+}
+
+/// The bytes the reopen cache holds now, for the held-bytes read (EXEC-COST-2).
+pub(crate) fn resolved_cache_bytes() -> u64 {
+    RESOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).held_bytes()
+}
 
 impl ResolvedCache {
     fn get(&mut self, key: &ResolvedKey) -> Option<std::sync::Arc<ResolvedEntry>> {
@@ -255,14 +285,29 @@ impl ResolvedCache {
     }
 
     fn touch(&mut self, entry: &std::sync::Arc<ResolvedEntry>) {
-        self.recent.retain(|kept| !std::sync::Arc::ptr_eq(kept, entry));
-        self.recent.push_front(std::sync::Arc::clone(entry));
-        self.recent.truncate(RESOLVED_RECENT);
+        self.touch_within(entry, resolved_cache_budget());
+    }
+
+    /// `entry` most recent; the oldest are dropped while the kept programs together hold more than `budget`. The newest
+    /// stays however large it is, so a reopen of the last program is always fast.
+    fn touch_within(&mut self, entry: &std::sync::Arc<ResolvedEntry>, budget: u64) {
+        let bytes = match self.recent.iter().position(|(kept, _)| std::sync::Arc::ptr_eq(kept, entry)) {
+            Some(at) => self.recent.remove(at).map_or(0, |(_, bytes)| bytes),
+            None => resolved_entry_bytes(entry),
+        };
+        self.recent.push_front((std::sync::Arc::clone(entry), bytes));
+        while self.recent.len() > 1 && self.held_bytes() > budget {
+            self.recent.pop_back();
+        }
+    }
+
+    fn held_bytes(&self) -> u64 {
+        self.recent.iter().map(|(_, bytes)| bytes).sum()
     }
 
     fn remove(&mut self, key: &ResolvedKey) {
         if let Some(entry) = self.entries.remove(key).and_then(|held| held.upgrade()) {
-            self.recent.retain(|kept| !std::sync::Arc::ptr_eq(kept, &entry));
+            self.recent.retain(|(kept, _)| !std::sync::Arc::ptr_eq(kept, &entry));
         }
     }
 
@@ -1174,24 +1219,48 @@ mod tests {
         std::sync::Arc::new(entry_over(None, Vec::new()))
     }
 
+    fn insert_within(cache: &mut ResolvedCache, key: ResolvedKey, entry: &std::sync::Arc<ResolvedEntry>, budget: u64) {
+        cache.entries.insert(key, std::sync::Arc::downgrade(entry));
+        cache.touch_within(entry, budget);
+    }
+
     #[test]
-    fn the_resolve_cache_keeps_the_most_recent_programs_and_releases_older_ones() {
+    fn the_resolve_cache_keeps_programs_within_its_byte_budget_and_releases_older_ones() {
+        let one = resolved_entry_bytes(&resolved_entry());
+        assert!(one > 0, "a resolved program has bytes");
         let mut cache = ResolvedCache::default();
-        let keys: Vec<ResolvedKey> = (0..RESOLVED_RECENT + 2).map(|i| (PathBuf::from(format!("/p{i}.lolo")), String::new())).collect();
+        let keys: Vec<ResolvedKey> = (0..5).map(|i| (PathBuf::from(format!("/p{i}.lolo")), String::new())).collect();
         for key in &keys {
-            cache.insert(key.clone(), &resolved_entry());
+            insert_within(&mut cache, key.clone(), &resolved_entry(), one * 3);
         }
         assert!(cache.get(&keys[0]).is_none() && cache.get(&keys[1]).is_none(), "the oldest are released");
-        assert!(keys[2..].iter().all(|key| cache.get(key).is_some()), "the most recent {RESOLVED_RECENT} stay");
+        assert!(keys[2..].iter().all(|key| cache.get(key).is_some()), "the most recent three stay");
+        assert_eq!(cache.held_bytes(), one * 3, "the cache counts what it keeps");
+    }
+
+    #[test]
+    fn a_resolved_entry_counts_the_lazy_pages_it_holds() {
+        let bare = resolved_entry_bytes(&entry_over(None, Vec::new()));
+        let with_page = resolved_entry_bytes(&entry_over(None, vec![page("Late", None)]));
+        assert!(with_page > bare, "a held lazy page is counted: {bare} -> {with_page}");
+    }
+
+    #[test]
+    fn edge_the_newest_program_stays_though_it_alone_is_over_the_budget() {
+        let mut cache = ResolvedCache::default();
+        let key = (PathBuf::from("/big.lolo"), String::new());
+        insert_within(&mut cache, key.clone(), &resolved_entry(), 0);
+        assert!(cache.get(&key).is_some());
     }
 
     #[test]
     fn control_a_program_a_caller_still_holds_stays_past_the_bound() {
         let mut cache = ResolvedCache::default();
         let held = resolved_entry();
-        cache.insert((PathBuf::from("/held.lolo"), String::new()), &held);
-        for i in 0..RESOLVED_RECENT + 2 {
-            cache.insert((PathBuf::from(format!("/p{i}.lolo")), String::new()), &resolved_entry());
+        let one = resolved_entry_bytes(&held);
+        insert_within(&mut cache, (PathBuf::from("/held.lolo"), String::new()), &held, one);
+        for i in 0..4 {
+            insert_within(&mut cache, (PathBuf::from(format!("/p{i}.lolo")), String::new()), &resolved_entry(), one);
         }
         let again = cache.get(&(PathBuf::from("/held.lolo"), String::new())).expect("still held by its caller");
         assert!(std::sync::Arc::ptr_eq(&again, &held));
@@ -1429,6 +1498,20 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_lolo_guest_twice_through_the_program_port_resolves_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("guest.lolo");
+        std::fs::write(&path, "app guest [\n  version: \"1.0.0\",\n]\n\norbital GuestO {\n  entity E [runtime] {\n    id : string!\n  }\n\n  trait T -> E {\n    initial: idle\n\n    state idle {\n      INIT -> idle\n    }\n  }\n}\n").unwrap();
+        let taken = || RESOLVES_FROM_SOURCE.with(std::cell::Cell::get);
+        let before = taken();
+        let (first, _) = crate::commands::program_host::resolved_program(&path).unwrap();
+        assert_eq!(taken(), before + 1, "the first open resolves the source");
+        let (second, _) = crate::commands::program_host::resolved_program(&path).unwrap();
+        assert_eq!(taken(), before + 1, "a second open of the same source lowers and resolves nothing");
+        assert_eq!(serde_json::to_value(&first).unwrap(), serde_json::to_value(&second).unwrap());
+    }
+
+    #[test]
     fn a_stored_program_whose_files_were_rewritten_with_the_same_content_is_read_back() {
         let dir = tempfile::tempdir().unwrap();
         let path = site_with_post(dir.path());
@@ -1564,7 +1647,7 @@ mod tests {
         let entry = resolve_file(&resolved);
         assert!(entry.schema().resolved.is_some(), "the resolved source keeps its stamp");
         assert_eq!(held(&resolved), 0, "a resolved file is its own cache (EXEC-LOAD-1)");
-        assert!(!RESOLVED.lock().unwrap().recent.iter().any(|kept| std::sync::Arc::ptr_eq(kept, &entry)), "nothing else keeps it alive");
+        assert!(!RESOLVED.lock().unwrap().recent.iter().any(|(kept, _)| std::sync::Arc::ptr_eq(kept, &entry)), "nothing else keeps it alive");
     }
 
     #[test]
