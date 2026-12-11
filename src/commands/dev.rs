@@ -541,8 +541,16 @@ fn resolved_hit(key: &ResolvedKey, path: &Path) -> Option<std::sync::Arc<Resolve
     Some(entry)
 }
 
+// How many programs this thread read, lowered and resolved from their sources rather than from a cache.
+#[cfg(test)]
+thread_local! {
+    static RESOLVES_FROM_SOURCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `path` read and resolved with the cache unlocked: a build-time describe resolves the program it names through this cache.
 fn resolve_uncached(key: ResolvedKey, options: &orbital_compiler::CompilerOptions, path: &Path, store_now: bool) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
+    #[cfg(test)]
+    RESOLVES_FROM_SOURCE.with(|n| n.set(n.get() + 1));
     orbital_core::read_set::begin();
     let parsed = orbital_core::read_set::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path.display(), e))
@@ -1400,6 +1408,40 @@ mod tests {
 
     fn resolve_file(path: &Path) -> std::sync::Arc<ResolvedEntry> {
         resolved_file(path).unwrap()
+    }
+
+    #[test]
+    fn a_second_open_of_an_unchanged_guest_resolves_nothing_and_an_edit_of_an_imported_file_resolves_again() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("post.orb"), POST).unwrap();
+        let path = dir.path().join("site.orb");
+        std::fs::write(&path, SITE).unwrap();
+        let taken = || RESOLVES_FROM_SOURCE.with(std::cell::Cell::get);
+        let first = resolve_file(&path);
+        let after_first = taken();
+        let again = resolve_file(&path);
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        assert_eq!(taken(), after_first, "an unchanged guest is served from the cache, not resolved");
+        std::fs::write(dir.path().join("post.orb"), POST.replace("PostState", "PostStateRenamed")).unwrap();
+        let edited = resolve_file(&path);
+        assert!(taken() > after_first, "an edited import invalidates the cached program");
+        assert!(!std::sync::Arc::ptr_eq(&first, &edited));
+    }
+
+    #[test]
+    fn a_stored_program_whose_files_were_rewritten_with_the_same_content_is_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = site_with_post(dir.path());
+        let resolved = resolve_file(&path);
+        let root = tempfile::tempdir().unwrap();
+        let cache = std::sync::Arc::new(DerivedLazyCache::in_dir(root.path(), "tool-a"));
+        let key = (path.clone(), "settings-a".to_string());
+        cache.put_program(&key, &resolved);
+        std::fs::write(dir.path().join("post.orb"), POST).unwrap();
+        std::fs::write(&path, SITE).unwrap();
+        assert!(stored_program(&cache, &key).is_some(), "the same sources under new stamps are the same program");
+        std::fs::write(dir.path().join("post.orb"), POST.replace("PostState", "PostStateRenamed")).unwrap();
+        assert!(stored_program(&cache, &key).is_none(), "control: changed content is not");
     }
 
     #[test]

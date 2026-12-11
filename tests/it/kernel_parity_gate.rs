@@ -15,6 +15,7 @@ const PINNED: &[&str] = &[
     "store/storage.replay.goldens.json",
     "net/http-keyed.replay.goldens.json",
     "ui/rasm/stack.replay.goldens.json",
+    "kernel/kernel-client.replay.goldens.json",
 ];
 
 fn std_spec(rel: &str) -> PathBuf {
