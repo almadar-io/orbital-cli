@@ -169,9 +169,10 @@ struct BehaviorDescription {
 }
 
 /// The app-header keys a description carries: the ones a program built from the behavior must keep to look and read
-/// as it does. Reach (hooks, egress, grants) is not here: composition unions it from the imports. `themeDefinitions`
-/// is not here either: resolve carries it for every program, declared theme or not, so it is derived, not declared.
-const DESCRIBED_HEADER_KEYS: [&str; 3] = ["theme", "themes", "locales"];
+/// as it does, and its reach (inbound hooks, egress hosts, OS grants), which validate requires each program to declare
+/// in its own header. `themeDefinitions` is not here: resolve carries it for every program, declared theme or not, so
+/// it is derived, not declared.
+const DESCRIBED_HEADER_KEYS: [&str; 6] = ["theme", "themes", "locales", "inbound", "egress", "osGrants"];
 
 fn described_header(program: &Value) -> serde_json::Map<String, Value> {
     DESCRIBED_HEADER_KEYS
@@ -733,6 +734,25 @@ mod tests {
         let description = described("");
         assert!(description.get("header").is_none(), "{description}");
         assert!(description["orbitals"].as_array().is_some_and(|o| o.len() == 1), "control: the rest is described");
+    }
+
+    #[test]
+    fn a_behavior_description_carries_the_reach_its_header_declares() {
+        let description = described(
+            r#","locales":["en"],"inbound":["personas"],"egress":["https://api.openai.com"],"osGrants":{"fs":[],"net":[{"target":"api.openai.com:443","kinds":["tcp"]}]}"#,
+        );
+        assert_eq!(description["header"]["inbound"], serde_json::json!(["personas"]), "{description}");
+        assert_eq!(description["header"]["egress"], serde_json::json!(["https://api.openai.com"]));
+        assert_eq!(
+            description["header"]["osGrants"]["net"],
+            serde_json::json!([{ "target": "api.openai.com:443", "kinds": ["tcp"] }])
+        );
+    }
+
+    #[test]
+    fn control_a_header_with_no_reach_carries_no_reach_keys() {
+        let description = described(r#","theme":"clay-light","locales":["en"]"#);
+        assert_eq!(description["header"], serde_json::json!({ "theme": "clay-light", "locales": ["en"] }));
     }
 
     #[test]
