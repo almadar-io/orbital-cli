@@ -801,11 +801,11 @@ fn describe_a_whole_behavior_and_one_orbital_from_the_resolved_program() {
     );
     assert_eq!(
         item["traits"][0]["knobs"],
-        serde_json::json!([{"name": "layout", "type": "string", "values": ["grid", "rows"], "default": "grid"}])
+        serde_json::json!([{"name": "layout", "type": "string", "values": ["grid", "rows"], "default": "grid", "defaultText": "grid"}])
     );
     assert_eq!(
         v["knobs"],
-        serde_json::json!([{"name": "appName", "type": "string", "default": "Shop"}])
+        serde_json::json!([{"name": "appName", "type": "string", "default": "Shop", "defaultText": "Shop"}])
     );
     assert_eq!(
         item["traits"][0]["events"]["transitions"],

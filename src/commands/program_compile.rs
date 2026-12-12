@@ -479,7 +479,8 @@ mod tests {
             PathBuf::from("/nowhere/n.lolo"),
             PathBuf::from("/nowhere/out"),
         );
-        let chrome = compile_mixed(&path, &output, Some(ShellType::ChromeExtension), None)
+        let sheet = orbital_core::runtime::theme::ThemeSheet { css: String::new(), files: Vec::new(), blocks: Vec::new(), themes: Vec::new(), definitions: Vec::new() };
+        let chrome = compile_mixed(&path, &output, Some(ShellType::ChromeExtension), None, &sheet)
             .unwrap_err()
             .to_string();
         assert!(chrome.contains("whole program"), "{chrome}");
@@ -488,6 +489,7 @@ mod tests {
             &output,
             Some(ShellType::Typescript),
             Some(ShellType::Android),
+            &sheet,
         )
         .unwrap_err()
         .to_string();
