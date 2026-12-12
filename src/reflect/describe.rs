@@ -95,6 +95,8 @@ struct KnobField {
     properties: Option<Vec<KnobField>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     default: Option<orbital_core::schema::SExpression>,
+    #[serde(rename = "defaultText", skip_serializing_if = "Option::is_none")]
+    default_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,6 +239,7 @@ fn field_of(name: &str, def: &FieldDefinition, events: &HashSet<String>) -> anyh
         values,
         properties,
         default: None,
+        default_text: None,
         label: None,
         description: def.description.clone(),
         synonyms: None,
@@ -282,6 +285,7 @@ fn knob_field(key: &str, cf: &ConfigField, vocab: &EventVocab<'_>) -> anyhow::Re
         values,
         properties,
         default: cf.default.clone(),
+        default_text: cf.default.as_ref().map(orbital_lolo::format_value),
         label: cf.label.clone(),
         description: cf.description.clone(),
         synonyms: cf.synonyms.clone(),
@@ -747,6 +751,19 @@ mod tests {
             description["header"]["osGrants"]["net"],
             serde_json::json!([{ "target": "api.openai.com:443", "kinds": ["tcp"] }])
         );
+    }
+
+    #[test]
+    fn a_knob_with_a_default_carries_it_as_lolo_text() {
+        let description = described(
+            r#","config":{"barrier":{"type":"number","default":3500},"unit":{"type":"string","default":"Temperature (K)"},"free":{"type":"number"}}"#,
+        );
+        let knob = |name: &str| {
+            description["knobs"].as_array().and_then(|ks| ks.iter().find(|k| k["name"] == name)).cloned().unwrap_or_default()
+        };
+        assert_eq!(knob("barrier")["defaultText"], "3500", "{description}");
+        assert_eq!(knob("unit")["defaultText"], "\"Temperature (K)\"");
+        assert!(knob("free").get("defaultText").is_none(), "control: a knob without a default has no text: {description}");
     }
 
     #[test]
