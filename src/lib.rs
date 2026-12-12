@@ -105,6 +105,13 @@ pub enum ShellMode {
     Server,
 }
 
+/// What `orb language-data` prints.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum LanguageDataKind {
+    Packs,
+    Bundle,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Run a long-lived program: boot it on the substrate host, mount INIT, and keep it
@@ -112,6 +119,13 @@ enum Commands {
     Run {
         /// The `.lolo`/`.orb` program.
         program: PathBuf,
+    },
+    /// Print the installed language data as JSON: `packs` is every installed vocabulary pack, `bundle` the whole
+    /// language bundle a host without `node_modules` installs; read from the working directory and the user store.
+    #[command(name = "language-data")]
+    LanguageData {
+        #[arg(value_enum)]
+        what: LanguageDataKind,
     },
     /// Internal: answer one `program/eval { generate }` (its options on stdin) as a child of the orb that asked (P-049).
     #[command(name = "__generate", hide = true)]
@@ -292,6 +306,10 @@ fn run_command(args: &[String]) -> anyhow::Result<i32> {
 fn dispatch(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Some(Commands::Run { program }) => commands::program_command::run_program(&program),
+        Some(Commands::LanguageData { what }) => {
+            println!("{}", commands::dev::language_data_json(what)?);
+            Ok(())
+        }
         Some(Commands::GenerateChild) => {
             let mut options = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut options)?;

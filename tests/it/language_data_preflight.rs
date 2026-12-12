@@ -124,3 +124,22 @@ fn control_an_orb_reading_the_language_it_was_built_against_lowers() {
     assert!(!stderr.contains("ORB_LANGUAGE_DATA_"), "the built language was refused: {stderr}");
     assert!(!stderr.contains("panicked"), "orb panicked: {stderr}");
 }
+
+#[test]
+fn language_data_packs_and_bundle_print_the_installed_language_as_json() {
+    let dir = project(false);
+    let packs = orb(dir.path(), &["language-data", "packs"]);
+    assert!(packs.status.success(), "language-data packs failed: {}", String::from_utf8_lossy(&packs.stderr));
+    let packs: serde_json::Value = from_json_str(&String::from_utf8_lossy(&packs.stdout)).unwrap();
+    for pack in packs.as_array().expect("packs is an array") {
+        for field in ["package", "version", "language", "vocabulary"] {
+            assert!(pack.get(field).is_some(), "a pack lacks `{field}`: {pack}");
+        }
+    }
+    let bundle = orb(dir.path(), &["language-data", "bundle"]);
+    assert!(bundle.status.success(), "language-data bundle failed: {}", String::from_utf8_lossy(&bundle.stderr));
+    let bundle: serde_json::Value = from_json_str(&String::from_utf8_lossy(&bundle.stdout)).unwrap();
+    assert_eq!(bundle["vocabularies"], packs, "the bundle carries the same packs");
+    assert!(bundle["core"]["patterns"].is_object() || bundle["core"]["patterns"].is_array());
+    assert!(bundle["std"]["operators"].is_object());
+}

@@ -607,6 +607,22 @@ pub(crate) struct ResolvedRead {
     pub(crate) program_path: Option<PathBuf>,
 }
 
+/// The program at `path` resolved whole: its orbitals and those of every `uses lazy` behavior split off it (G-CROSS-732
+/// resolves whole, then splits lazy out, so what checks the program's wiring sees both). Each lazy orbital's own grants and
+/// calls count as the program's.
+fn resolved_whole(path: &Path) -> anyhow::Result<orbital_core::OrbitalSchema> {
+    fn orbitals_of(lazy: &[orbital_compiler::phases::lazy::ResolvedLazy], into: &mut Vec<orbital_core::schema::Orbital>) {
+        for child in lazy {
+            into.extend(child.schema.orbitals.iter().cloned());
+            orbitals_of(&child.lazy, into);
+        }
+    }
+    let (entry, lazy) = super::dev::resolved_with_lazy(path)?;
+    let mut whole = entry.schema().clone();
+    orbitals_of(&lazy, &mut whole.orbitals);
+    Ok(whole)
+}
+
 /// `orb resolve`: the text of the program at `path` resolved (carrying its messages), written to `output` with its lazy children.
 /// A resolved source is answered as it was read and never written out again (EXEC-LOAD-1).
 pub(crate) fn resolved_read(path: &Path, output: Option<&Path>) -> anyhow::Result<ResolvedRead> {
@@ -1216,6 +1232,28 @@ struct GenerateArgs {
     source: Option<PathBuf>,
     web_client: bool,
     shell_origin: Option<String>,
+    theme_sheet: orbital_core::runtime::theme::ThemeSheet,
+}
+
+/// `generate: { path, themeInputs: true }`: the themes the program at `path` paints, as `{ declared, defaults }` (the
+/// definitions the program declares, in order, and the default preset it carries), which the compile boots
+/// `std-theme-boot` with; nothing is generated. A data read of what the resolved program carries, no evaluation.
+fn theme_inputs_path(generate: &serde_json::Value) -> Result<PathBuf, SubstrateFailure> {
+    let g = Options::of("program/eval", generate)?;
+    g.only("generate themeInputs", &["path", "themeInputs"])?;
+    g.absolute("path", "generate themeInputs")
+}
+
+fn theme_inputs(generate: &serde_json::Value) -> Result<serde_json::Value, SubstrateFailure> {
+    use orbital_core::runtime::theme::{program_theme_definitions, ThemePresets, DEFAULT_THEME_BASE};
+    let op = "program/eval";
+    let path = theme_inputs_path(generate)?;
+    let (entry, _lazy) = super::dev::resolved_with_lazy(&path).map_err(|e| failure(format!("{op}: {e}")))?;
+    let schema = entry.schema();
+    let carried = schema.theme_definitions.as_deref().unwrap_or_default();
+    let declared = program_theme_definitions(schema, &ThemePresets::from_definitions(carried));
+    let defaults: Vec<_> = carried.iter().filter(|t| t.name == DEFAULT_THEME_BASE).collect();
+    Ok(serde_json::json!({ "declared": declared, "defaults": defaults }))
 }
 
 fn generate_args(options: &serde_json::Value) -> Result<GenerateArgs, SubstrateFailure> {
@@ -1227,7 +1265,7 @@ fn generate_args(options: &serde_json::Value) -> Result<GenerateArgs, SubstrateF
         "generate",
         &[
             "path", "output", "shell", "mode", "frontend", "backend", "backendUrl", "renderer", "patterns", "devLogs", "host",
-            "emitOrb", "webClient", "shellOrigin", "source",
+            "emitOrb", "webClient", "shellOrigin", "source", "themeSheet",
         ],
     )?;
     let web_client = g.flag("webClient")?;
@@ -1257,7 +1295,18 @@ fn generate_args(options: &serde_json::Value) -> Result<GenerateArgs, SubstrateF
         source,
         web_client,
         shell_origin,
+        theme_sheet: theme_sheet_of(generate)?,
     })
+}
+
+fn theme_sheet_of(generate: &serde_json::Value) -> Result<orbital_core::runtime::theme::ThemeSheet, SubstrateFailure> {
+    let op = "program/eval";
+    let sheet = generate.get("themeSheet").ok_or_else(|| {
+        failure(format!(
+            "{op}: `generate` needs the program's `themeSheet` (std-theme-boot's THEME_SHEET, painted by the caller): a compile never builds its themes itself"
+        ))
+    })?;
+    orbital_core::json_value::from_json_value(sheet).map_err(|e| failure(format!("{op}: `themeSheet` is not a theme sheet: {e}")))
 }
 
 /// What `orb compile` does and prints for `options`, in this process: `{ lines, files, warnings, nextSteps, webClient }`;
@@ -1266,6 +1315,10 @@ fn generate_args(options: &serde_json::Value) -> Result<GenerateArgs, SubstrateF
 fn generate_in_process(options: &serde_json::Value) -> Result<serde_json::Value, SubstrateFailure> {
     use crate::commands::program_compile::{compile_run, CompileRequest};
     let op = "program/eval";
+    let generate = options.get("generate").unwrap_or(&serde_json::Value::Null);
+    if Options::of(op, generate)?.flag("themeInputs")? {
+        return theme_inputs(generate);
+    }
     let a = generate_args(options)?;
     let report = compile_run(CompileRequest {
         path: &a.path,
@@ -1281,6 +1334,7 @@ fn generate_in_process(options: &serde_json::Value) -> Result<serde_json::Value,
         host: a.host,
         emit_orb: a.emit_orb.as_deref(),
         source: a.source.as_deref(),
+        theme_sheet: &a.theme_sheet,
     })
     .map_err(|e| failure(format!("{op}: {e}")))?;
     let web_client = if a.web_client {
@@ -1346,10 +1400,16 @@ fn generate_answer(report: &orbital_compiler::mixed::CompileReport, web_client: 
 }
 
 fn resolve_parsed(schema: orbital_core::OrbitalSchema, path: &Path) -> anyhow::Result<orbital_core::OrbitalSchema> {
+    Ok(resolve_parsed_with_lazy(schema, path)?.0)
+}
+
+fn resolve_parsed_with_lazy(
+    schema: orbital_core::OrbitalSchema,
+    path: &Path,
+) -> anyhow::Result<(orbital_core::OrbitalSchema, Vec<orbital_compiler::phases::lazy::ResolvedLazy>)> {
     use orbital_compiler::{phases::lazy::resolve_program_with_path, CompilerOptions};
-    let (resolved, _lazy) = resolve_program_with_path(schema, &CompilerOptions::from_env(), Some(path))
-        .map_err(|e| anyhow::anyhow!("Failed to resolve {}: {}", path.display(), e))?;
-    Ok(resolved)
+    resolve_program_with_path(schema, &CompilerOptions::from_env(), Some(path))
+        .map_err(|e| anyhow::anyhow!("Failed to resolve {}: {}", path.display(), e))
 }
 
 /// The program at `path` resolved with each step's `config` knob values written over its trait's defaults, as
@@ -1370,14 +1430,46 @@ fn resolve_with_step_config_at(path: &Path, source: &Path, steps: &[serde_json::
 /// A program handed as a copy at `path`, resolved for a replay: its imports resolve against the copy (an atom that names
 /// its own behavior must not import itself), and its `locales/` catalogs come from beside `source`, its own file.
 fn resolve_for_replay(program: orbital_core::OrbitalSchema, path: &Path, source: &Path) -> anyhow::Result<orbital_core::OrbitalSchema> {
-    let mut resolved = resolve_parsed(program, path)?;
+    Ok(resolve_for_replay_with_lazy(program, path, source)?.0)
+}
+
+/// [`resolve_for_replay`] with the program's `uses lazy` children, which the replay's kernel mounts on first need (EXEC-LOAD-2).
+fn resolve_for_replay_with_lazy(
+    program: orbital_core::OrbitalSchema,
+    path: &Path,
+    source: &Path,
+) -> anyhow::Result<(orbital_core::OrbitalSchema, Vec<orbital_compiler::phases::lazy::ResolvedLazy>)> {
+    let (mut resolved, lazy) = resolve_parsed_with_lazy(program, path)?;
     if source != path && resolved.locales.as_ref().is_some_and(|locales| !locales.is_empty()) {
-        let dir = source.parent().unwrap_or(Path::new("."));
-        let catalogs = orbital_compiler::phases::messages::merged_catalogs(&resolved, dir)
-            .map_err(|e| anyhow::anyhow!("the catalogs beside {}: {e}", source.display()))?;
+        let catalogs = replay_catalogs(&mut resolved, path, source)?;
         resolved.messages = Some(catalogs);
     }
-    Ok(resolved)
+    Ok((resolved, lazy))
+}
+
+/// The catalogs of a program handed as a copy at `path` whose own file is `source`: the program's own (`.`) from beside
+/// `source`, each imported behavior's from where the copy's resolution measured it (its directory is relative to `path`).
+fn replay_catalogs(
+    resolved: &mut orbital_core::OrbitalSchema,
+    path: &Path,
+    source: &Path,
+) -> anyhow::Result<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>> {
+    let sources = resolved.metadata.as_mut().and_then(|m| m.message_sources.take());
+    let part = |resolved: &mut orbital_core::OrbitalSchema, own: bool, at: &Path| -> anyhow::Result<_> {
+        if let Some(metadata) = resolved.metadata.as_mut() {
+            metadata.message_sources = sources.as_ref().map(|all| all.iter().filter(|(_, dir)| (dir.as_str() == ".") == own).map(|(n, d)| (n.clone(), d.clone())).collect());
+        }
+        orbital_compiler::phases::messages::merged_catalogs(resolved, at.parent().unwrap_or(Path::new(".")))
+            .map_err(|e| anyhow::anyhow!("the catalogs beside {}: {e}", at.display()))
+    };
+    let mut merged = part(resolved, false, path)?;
+    for (locale, own) in part(resolved, true, source)? {
+        merged.entry(locale).or_default().extend(own);
+    }
+    if let Some(metadata) = resolved.metadata.as_mut() {
+        metadata.message_sources = sources;
+    }
+    Ok(merged)
 }
 
 /// A replay asked to keep rows in memory (`program/step` `store: "memory"`): every row ask goes to the replay's own
@@ -1394,6 +1486,14 @@ fn without_store_drivers(schema: &mut orbital_core::OrbitalSchema) {
     }
 }
 
+/// [`without_store_drivers`] for each lazy child, nested ones included: a lazy orbital that mounts in a memory replay reads and writes memory too.
+fn lazy_without_store_drivers(lazy: &mut [orbital_compiler::phases::lazy::ResolvedLazy]) {
+    for child in lazy {
+        without_store_drivers(&mut child.schema);
+        lazy_without_store_drivers(&mut child.lazy);
+    }
+}
+
 /// Replays `steps` on the program at `path` (`orb execute --steps`); `live` answers their os/* and http asks on the
 /// native program host instead of leaving keyed ones pending (G-ORB-459).
 /// `keep_states` keeps every trait's state and every executed trait's entity on each step, which only the raw report prints.
@@ -1404,9 +1504,10 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
     let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("Failed to read {}: {e}", path.display()))?;
     let text = with_step_config(&text, steps).map_err(|e| anyhow::anyhow!(e))?.unwrap_or(text);
     let program = parsed_text(&text, path)?;
-    let mut resolved = resolve_for_replay(program.clone(), path, source)?;
+    let (mut resolved, mut lazy) = resolve_for_replay_with_lazy(program.clone(), path, source)?;
     if memory_store {
         without_store_drivers(&mut resolved);
+        lazy_without_store_drivers(&mut lazy);
     }
     let defs = trait_definitions(&resolved);
     let clock = StepClock::new();
@@ -1423,6 +1524,7 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
         None
     };
     let replay_kernel;
+    let lazy_dir;
     let kernel: &RuntimeKernel = match &live_host {
         Some((host, _files)) => host.kernel(),
         None => {
@@ -1431,6 +1533,11 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
                 std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
                 orbital_core::KernelConfig { clock: Some(clock.dispatch_clock()), test_hosts: true, ..Default::default() },
             );
+            if !lazy.is_empty() {
+                lazy_dir = crate::commands::dev::scratch_dir("orbital-replay-lazy-")?;
+                orbital_compiler::phases::lazy::write_resolved_lazy(lazy_dir.path(), &lazy)?;
+                replay_kernel.set_lazy_source(std::sync::Arc::new(orbital_core::runtime::FileLazySource::beside(&lazy_dir.path().join("program.orb"))));
+            }
             replay_kernel.register_schema(resolved).map_err(|e| anyhow::anyhow!("Failed to register {}: {e}", path.display()))?;
             &replay_kernel
         }
@@ -1510,7 +1617,6 @@ impl ProgramHost {
         let op = "program/os-grants";
         let options = to_json(args.get(1).unwrap_or(&Value::Null));
         let given: orbital_core::OrbitalSchema;
-        let entry;
         let (schema, pass): (&orbital_core::OrbitalSchema, _) = if options.is_null() {
             let program = program_arg(op, args.first())?;
             given = orbital_core::json_value::from_json_value(&program).map_err(|e| failure(format!("{op}: not a program: {e}")))?;
@@ -1521,8 +1627,8 @@ impl ProgramHost {
             let pass = if options.flag("final")? { orbital_core::runtime::os_grants::OsGrantPass::Final } else { orbital_core::runtime::os_grants::OsGrantPass::Written };
             if options.map.contains_key("path") {
                 let path = options.absolute("path", "path")?;
-                entry = super::dev::resolved_file(&path).map_err(|e| failure(format!("{op}: {e}")))?;
-                (entry.schema(), pass)
+                given = resolved_whole(&path).map_err(|e| failure(format!("{op}: {e}")))?;
+                (&given, pass)
             } else {
                 let program = program_arg(op, args.first())?;
                 given = orbital_core::json_value::from_json_value(&program).map_err(|e| failure(format!("{op}: not a program: {e}")))?;
@@ -1734,7 +1840,12 @@ impl ProgramHost {
     /// host?, listenHost?, port?, emitOrb?, webClient?, source? } }`: what `orb compile` does and prints, as `{ lines, files,
     /// warnings, nextSteps, webClient }`; `webClient: true` also copies the shell's prebuilt web client into the output. The program is validated before anything is generated, as the command does.
     fn eval_generate(options: &serde_json::Value) -> Result<Value, SubstrateFailure> {
-        generate_args(options)?;
+        let generate = options.get("generate").unwrap_or(&serde_json::Value::Null);
+        if Options::of("program/eval", generate)?.flag("themeInputs")? {
+            theme_inputs_path(generate)?;
+        } else {
+            generate_args(options)?;
+        }
         from_json(generate_in_child(options).map_err(|e| failure(format!("program/eval: {e}")))?)
     }
 
@@ -3671,6 +3782,22 @@ orbital O {
         assert!(cold.0.is_empty(), "the written pass reports no unused entry: {cold:?}");
     }
 
+    // G-ORB-704: the grant check reads the program whole, so a grant only a `uses lazy` orbital's call uses is used.
+    #[test]
+    fn os_grants_count_a_lazy_orbitals_calls_as_the_programs() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let child = "app child [ version: \"1.0.0\" ]\norbital KidOrbital {\n  entity KidRow [runtime] {\n    id : string!\n  }\n  trait KidRead -> KidRow [server] {\n    initial: idle\n    state idle {\n      INIT -> idle\n        (os/getenv \"LAZY_VAR\" { emit: { success: GOT, failure: FAILED } })\n      GOT -> idle\n      FAILED -> idle\n    }\n    emits {\n      GOT { value : { value : string }! }\n      FAILED { error : string }\n    }\n    listens {\n      GOT { value : { value : string }! }\n      FAILED { error : string }\n    }\n  }\n  page \"/kid\" as KidPage -> KidRead\n}\n";
+        let parent = "app main [ version: \"1.0.0\", env: [\"LAZY_VAR\"] ]\nuses lazy Child from \"./child\"\norbital MainOrbital {\n  entity Item [runtime] {\n    id : string!\n  }\n  trait MainView -> Item {\n    initial: a\n    state a {\n      INIT -> a\n        (render-ui main { type: typography, content: \"main\" })\n    }\n  }\n  page \"/\" as Home -> MainView\n}\norbital Kid = Child.orbitals.KidOrbital {\n}\n";
+        std::fs::write(dir.path().join("child.lolo"), child).unwrap();
+        let file = dir.path().join("main.lolo");
+        std::fs::write(&file, parent).unwrap();
+        let options = from_json(serde_json::json!({ "path": file.display().to_string(), "final": true })).unwrap();
+        let answer = json(&ProgramHost.run("program/os-grants", &[Value::Null, options]).expect("answers"));
+        let unused: Vec<&serde_json::Value> = answer["findings"].as_array().expect("a list").iter().filter(|f| f["code"] == "unused").collect();
+        assert!(unused.is_empty(), "the lazy orbital's call uses LAZY_VAR: {answer}");
+    }
+
     #[test]
     fn control_read_with_references_answers_none_for_a_program_without_uses() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4101,6 +4228,36 @@ orbital O {
         assert!(refusal(serde_json::json!({ "generate": { "path": "/n.lolo", "output": "/o", "shell": "android", "renderer": "native-gpu2" } })).contains("`renderer` \"native-gpu2\" is not one of the accepted values"));
         assert!(refusal(serde_json::json!({ "generate": { "path": "/n.lolo", "output": "/o", "shell": "typescript" }, "final": true })).contains("unsupported option \"final\""));
         assert!(refusal(serde_json::json!({ "generate": { "path": "/nowhere/n.lolo", "output": "/o", "shell": "typescript" } })).contains("program/eval:"));
+    }
+
+    #[test]
+    fn a_generate_without_the_programs_theme_sheet_is_refused_and_a_malformed_one_too() {
+        let refusal = |options: serde_json::Value| generate_with(options).unwrap_err().message;
+        let missing = refusal(serde_json::json!({ "generate": { "path": "/n.lolo", "output": "/o", "shell": "typescript" } }));
+        assert!(missing.contains("needs the program's `themeSheet`"), "{missing}");
+        let malformed = refusal(serde_json::json!({ "generate": { "path": "/n.lolo", "output": "/o", "shell": "typescript", "themeSheet": { "css": 1 } } }));
+        assert!(malformed.contains("`themeSheet` is not a theme sheet"), "{malformed}");
+        let inputs = refusal(serde_json::json!({ "generate": { "path": "/n.lolo", "themeInputs": true, "output": "/o" } }));
+        assert!(inputs.contains("unsupported option \"output\" with `generate themeInputs`"), "{inputs}");
+    }
+
+    #[test]
+    fn the_theme_inputs_of_a_program_are_its_declared_themes_and_the_default_preset_it_carries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let program = |theme: &str| {
+            let file = dir.path().join(format!("{}.orb", theme.len()));
+            let mut schema = orbital_core::schema::parse_schema(&format!(r#"{{"name":"t","orbitals":[]{theme}}}"#)).expect("parses");
+            orbital_core::runtime::theme::carry_theme_definitions(&mut schema, orbital_core::runtime::theme::ThemePresets::installed());
+            std::fs::write(&file, serde_json::to_string(&schema).unwrap()).unwrap();
+            file
+        };
+        let inputs = |file: &Path| theme_inputs(&serde_json::json!({ "path": file.display().to_string(), "themeInputs": true })).expect("reads");
+        let declared = inputs(&program(r#","theme":"almadar-dark""#));
+        assert_eq!(declared["declared"][0]["name"], "almadar", "{declared}");
+        assert_eq!(declared["defaults"][0]["name"], orbital_core::runtime::theme::DEFAULT_THEME_BASE, "{declared}");
+        let none = inputs(&program(""));
+        assert!(none["declared"].as_array().is_some_and(Vec::is_empty), "control: no declared theme, no declared definition: {none}");
+        assert_eq!(none["defaults"][0]["name"], orbital_core::runtime::theme::DEFAULT_THEME_BASE);
     }
 
     #[test]
@@ -5017,6 +5174,23 @@ orbital O {
         assert!(value["orbitals"][0]["entity"].get("store").is_none(), "{value}");
         assert!(value["orbitals"][0]["auxiliaryEntities"][0].get("store").is_none(), "{value}");
 
+        let child = |store: bool, nested: Vec<orbital_compiler::phases::lazy::ResolvedLazy>| {
+            let entity = if store { serde_json::json!({ "name": "Ticket", "persistence": "persistent", "store": "Rows", "fields": [] }) } else { serde_json::json!({ "name": "Ticket", "persistence": "runtime", "fields": [] }) };
+            orbital_compiler::phases::lazy::ResolvedLazy {
+                orbital: "Late".into(),
+                orb_ref: "lazy/Late.orb".into(),
+                schema: orbital_core::json_value::from_json_value(&serde_json::json!({ "name": "Late", "store": "Rows", "orbitals": [{ "name": "Late", "entity": entity, "traits": [] }] })).unwrap(),
+                lazy: nested,
+                cache_key: None,
+            }
+        };
+        let mut lazy = vec![child(true, vec![child(true, Vec::new())])];
+        lazy_without_store_drivers(&mut lazy);
+        for page in [&lazy[0], &lazy[0].lazy[0]] {
+            let value = serde_json::to_value(&page.schema).unwrap();
+            assert!(value.get("store").is_none() && value["orbitals"][0]["entity"].get("store").is_none(), "a lazy child of a memory replay keeps no store driver: {value}");
+        }
+
         let program = from_json(serde_json::json!({ "name": "CounterApp", "orbitals": [{ "name": "Counting",
             "entity": { "name": "Counter", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "pages": [],
@@ -5047,6 +5221,26 @@ orbital O {
         let messages = |at: &Path| serde_json::to_value(resolve_with_step_config_at(&copy, at, &[]).unwrap()).unwrap()["messages"].clone();
         assert_eq!(messages(&source)["sl"]["tiny:greeting"], serde_json::json!("Pozdravljeni"));
         assert_eq!(messages(&copy)["sl"]["tiny:greeting"], serde_json::Value::Null, "control: the copy has no catalog beside it");
+    }
+
+    #[test]
+    fn a_replay_copy_reads_an_imported_behaviors_catalog_where_the_copy_measured_it_and_its_own_beside_the_source() {
+        let scratch = Scratch::new("almadar-replay-catalogs").unwrap();
+        let root = scratch.write("keep", "").unwrap().parent().unwrap().to_path_buf();
+        for dir in ["copy", "src/a", "dep/locales/en", "src/a/locales/en"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("dep/locales/en/dep.json"), r#"{"all":"All"}"#).unwrap();
+        std::fs::write(root.join("src/a/locales/en/tiny.json"), r#"{"hello":"Hi"}"#).unwrap();
+        let mut resolved: orbital_core::OrbitalSchema = orbital_core::json_value::from_json_value(&serde_json::json!({
+            "name": "tiny", "locales": ["en"], "orbitals": [],
+            "_metadata": { "messageSources": { "tiny": ".", "dep": "../dep" } }
+        }))
+        .unwrap();
+        let catalogs = replay_catalogs(&mut resolved, &root.join("copy/program.orb"), &root.join("src/a/tiny.lolo")).unwrap();
+        assert_eq!(catalogs["en"]["dep:all"], "All", "the imported behavior's catalog: {catalogs:?}");
+        assert_eq!(catalogs["en"]["tiny:hello"], "Hi", "control: the program's own catalog still comes from beside the source: {catalogs:?}");
+        assert!(!catalogs["en"].contains_key("dep:missing"), "control: nothing is invented");
     }
 
     #[test]

@@ -2,6 +2,18 @@
 
 use std::path::{Path, PathBuf};
 
+/// The installed language data `orb language-data` prints: the packs `orbital_core::i18n::packs::discover_vocabulary_packs`
+/// finds from the working directory and the user store, or the whole bundle.
+pub(crate) fn language_data_json(what: crate::LanguageDataKind) -> anyhow::Result<String> {
+    match what {
+        crate::LanguageDataKind::Packs => {
+            let packs = orbital_core::language_data::vocabulary_packs_value()?;
+            Ok(serde_json::to_string(&packs)?)
+        }
+        crate::LanguageDataKind::Bundle => Ok(orbital_core::language_data::language_bundle_json()?),
+    }
+}
+
 /// A resolved program written to a directory this run owns; the directory is removed when this is dropped, on every
 /// exit path. The name carries a random suffix, so no two runs, in one process or several, share a path.
 pub(crate) struct ResolvedProgram {

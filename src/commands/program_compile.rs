@@ -25,6 +25,14 @@ pub(crate) struct CompileRequest<'a> {
     pub emit_orb: Option<&'a Path>,
     /// The program file whose folder holds its `locales/` and `public/`, when `path` was written elsewhere.
     pub source: Option<&'a Path>,
+    /// The program's themes sheet, painted by `std-theme-boot` and carried to the shell as data.
+    pub theme_sheet: &'a orbital_core::runtime::theme::ThemeSheet,
+}
+
+use orbital_core::runtime::theme::THEME_SHEET_OPTION;
+
+fn theme_sheet_value(sheet: &orbital_core::runtime::theme::ThemeSheet) -> anyhow::Result<Value> {
+    serde_json::to_value(sheet).map_err(|e| anyhow::anyhow!("the themes sheet could not be carried to the shell: {e}"))
 }
 
 fn mixed_shell(shell: ShellType) -> MixedShell {
@@ -170,9 +178,10 @@ pub(crate) fn compile_run(request: CompileRequest) -> anyhow::Result<CompileRepo
         host,
         emit_orb,
         source,
+        theme_sheet,
     } = request;
     if frontend.is_some() || backend.is_some() {
-        return compile_mixed(path, output, frontend, backend);
+        return compile_mixed(path, output, frontend, backend, theme_sheet);
     }
     let mut lines = vec![
         format!("Compiling schema: {}", path.display()),
@@ -220,6 +229,7 @@ pub(crate) fn compile_run(request: CompileRequest) -> anyhow::Result<CompileRepo
             shell_options.insert("backendUrl".to_string(), Value::from(url));
         }
     }
+    shell_options.insert(THEME_SHEET_OPTION.to_string(), theme_sheet_value(theme_sheet)?);
     refuse_invalid(path, path)?;
     let response = shell_programs::generate(
         shell.program(),
@@ -290,6 +300,7 @@ fn compile_mixed(
     output: &PathBuf,
     frontend: Option<ShellType>,
     backend: Option<ShellType>,
+    theme_sheet: &orbital_core::runtime::theme::ThemeSheet,
 ) -> anyhow::Result<CompileReport> {
     let (front, back) = (frontend.map(mixed_shell), backend.map(mixed_shell));
     if let Some(refusal) = mixed::refuse_pair(front, back) {
@@ -331,6 +342,7 @@ fn compile_mixed(
                 );
             }
         }
+        shell_options.insert(THEME_SHEET_OPTION.to_string(), theme_sheet_value(theme_sheet)?);
         let response = shell_programs::generate(
             shell.program(),
             &compile_path,
