@@ -369,7 +369,7 @@ pub(crate) fn resolve_vectors(
 /// keys in declaration order; nothing is written, so a program with lazy behaviors or locales is not refused.
 #[cfg(test)]
 pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Value> {
-    resolved_value_with(path, placements, false, false, false, false, false)
+    resolved_value_with(path, placements, false, false, false, false, false, &[])
 }
 
 /// [`resolved_value`], with `owners`: the kernel's owners fact of the root program (`program/inputs { owners: true }`'s
@@ -378,7 +378,7 @@ pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Va
 /// (EXEC-LOAD-3) of the root program and of each lazy one, every finding a validation error (`code`, `path`, `message`,
 /// `entity?`, `field?`); nothing is registered. With `origin`: the root program's client origin table (`{ entries: [{ trait,
 /// event, origin }] }`, the table the kernel's client gate reads, G-CROSS-959), from the same registered kernel.
-pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, origin: bool, load_check: bool, hosts: bool, guests: bool) -> anyhow::Result<Value> {
+pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, origin: bool, load_check: bool, hosts: bool, guests: bool, guest_paths: &[String]) -> anyhow::Result<Value> {
     use orbital_compiler::phases::lazy::resolved_value as canonical;
     use orbital_core::value_serialize::to_value;
     let (entry, lazy) = super::dev::resolved_with_lazy(path)?;
@@ -410,7 +410,7 @@ pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, o
         .into_iter()
         .map(|(orbital, child)| Value::object(orbital_core::ValueMap::from_iter([("orbital".into(), orbital), ("program".into(), child)])))
         .collect::<Vec<_>>();
-    let named_guests = if guests { Some(guests_fact(path, resolved, &program)?) } else { None };
+    let named_guests = if guests || !guest_paths.is_empty() { Some(guests_fact(path, resolved, &program, guests, guest_paths)?) } else { None };
     let hosts_orbitals = hosts.then(|| program.get("orbitals").cloned().unwrap_or_else(|| Value::array(Vec::new())));
     let mut answer = orbital_core::ValueMap::from_iter([("program".into(), program), ("lazy".into(), Value::array(lazy))]);
     if let Some(placed) = placed {
@@ -468,13 +468,26 @@ fn guest_checked_grants(schema: &orbital_core::OrbitalSchema) -> orbital_core::r
 }
 
 /// The hosts-style `guests` fact (G-CROSS-709): every guest the program names with `(behavior/ref "<spec>")`, the env, net and fs
-/// its program declares, and what of those the opener's own grants do not cover (the kernel's `covers` check).
-fn guests_fact(path: &Path, opener: &orbital_core::OrbitalSchema, program: &Value) -> anyhow::Result<Value> {
+/// its program declares, and what of those the opener's own grants do not cover (the kernel's `covers` check). Each of
+/// `paths` (a release the opener would open, G-CROSS-1096) is answered after them by the same check, its path as `spec`;
+/// `found` is false, with nothing declared or missing, when no file is at the path.
+fn guests_fact(path: &Path, opener: &orbital_core::OrbitalSchema, program: &Value, named: bool, paths: &[String]) -> anyhow::Result<Value> {
     use orbital_core::value_serialize::to_value;
     let mut specs = Vec::new();
-    guest_specs(program, &mut specs);
+    if named {
+        guest_specs(program, &mut specs);
+    }
     let held = guest_checked_grants(opener);
-    let rows = specs
+    let row = |spec: String, found: bool, guest: orbital_core::runtime::os_grants::OsGrants| -> anyhow::Result<Value> {
+        let missing = orbital_core::runtime::os_grants::covers(&held, &guest).err().unwrap_or_default();
+        Ok(Value::object(orbital_core::ValueMap::from_iter([
+            ("spec".into(), Value::String(spec.into())),
+            ("found".into(), Value::Bool(found)),
+            ("grants".into(), to_value(&guest)?),
+            ("missing".into(), to_value(&missing)?),
+        ])))
+    };
+    let mut rows = specs
         .into_iter()
         .map(|spec| {
             let source = match spec.strip_prefix("./") {
@@ -487,15 +500,19 @@ fn guests_fact(path: &Path, opener: &orbital_core::OrbitalSchema, program: &Valu
                 }
                 None => reflect::behavior_source_path(&spec)?,
             };
-            let guest = guest_checked_grants(crate::commands::dev::resolved_file(&source)?.schema());
-            let missing = orbital_core::runtime::os_grants::covers(&held, &guest).err().unwrap_or_default();
-            Ok(Value::object(orbital_core::ValueMap::from_iter([
-                ("spec".into(), Value::String(spec.into())),
-                ("grants".into(), to_value(&guest)?),
-                ("missing".into(), to_value(&missing)?),
-            ])))
+            row(spec, true, guest_checked_grants(crate::commands::dev::resolved_file(&source)?.schema()))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    for guest in paths {
+        let source = Path::new(guest);
+        anyhow::ensure!(source.is_absolute(), "guestPaths names {guest}, which is not an absolute path");
+        if !source.exists() {
+            rows.push(row(guest.clone(), false, Default::default())?);
+            continue;
+        }
+        let schema = crate::commands::dev::resolved_file(source).map_err(|e| anyhow::anyhow!("the guest {guest} does not read: {e}"))?;
+        rows.push(row(guest.clone(), true, guest_checked_grants(schema.schema()))?);
+    }
     Ok(Value::array(rows))
 }
 
@@ -1723,8 +1740,12 @@ impl ProgramHost {
         let load_check = answered(inspection.load_check, "loadCheck")?;
         let hosts = answered(inspection.hosts, "hosts")?;
         let guests = answered(inspection.guests, "guests")?;
+        let guest_paths = inspection.guest_paths.clone().unwrap_or_default();
+        if !guest_paths.is_empty() && !text_off {
+            return Err(failure("program/read: `guestPaths` answers with `text: false` and no `output`".to_string()));
+        }
         if text_off {
-            return resolved_value_with(path, placements, owners, origin, load_check, hosts, guests).map_err(|e| failure(format!("program/read: {e}")));
+            return resolved_value_with(path, placements, owners, origin, load_check, hosts, guests, &guest_paths).map_err(|e| failure(format!("program/read: {e}")));
         }
         let with_text = inspection.text != Some(false);
         let read = resolved_read(path, output.as_deref())
@@ -3017,6 +3038,46 @@ orbital O {
         assert!(plain.get("guests").is_none(), "control: no option, no guests: {plain}");
         let refused = ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(serde_json::json!({ "resolve": true, "guests": true, "path": whole.display().to_string() })).unwrap()]).unwrap_err();
         assert!(refused.message.contains("`guests` answers with `text: false`"), "{}", refused.message);
+    }
+
+    // G-CROSS-1096: a runtime deploy names the releases its new host program would refuse, by the check program/open makes.
+    #[test]
+    fn read_with_guest_paths_answers_each_named_program_with_the_grants_the_opener_lacks() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let release = |name: &str, env: &str| {
+            let file = dir.path().join(format!("{name}.lolo"));
+            std::fs::write(&file, format!("app {name} [\n  version: \"1.0.0\",\n  env: [{env}]\n]\n\norbital Shop {{\n  entity Cart [runtime] {{\n    id : string!\n  }}\n  trait View -> Cart {{\n    initial: idle\n    state idle {{\n      INIT -> idle\n    }}\n  }}\n  page \"/\" as Home -> View\n}}\n")).unwrap();
+            file.display().to_string()
+        };
+        let lacking = release("lacking", "\"DROPPED_NAME\", \"SHARED_NAME\"");
+        let covered = release("covered", "\"SHARED_NAME\"");
+        let opener = dir.path().join("opener.lolo");
+        std::fs::write(&opener, "app opener [\n  version: \"1.0.0\",\n  env: [\"SHARED_NAME\"]\n]\n\norbital Desk {\n  entity Row [runtime] {\n    id : string!\n  }\n  trait Open -> Row {\n    initial: idle\n    state idle {\n      INIT -> idle\n    }\n  }\n  page \"/\" as Home -> Open\n}\n").unwrap();
+        let read = |options: serde_json::Value| ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(options).unwrap()]);
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [lacking.clone(), covered.clone()] })).expect("resolves"));
+        let guests = answer["guests"].as_array().expect("guests");
+        assert_eq!(guests.len(), 2, "one row per path, and no behavior/ref rows without guests: {answer}");
+        assert_eq!(guests[0]["spec"], serde_json::json!(lacking), "{answer}");
+        assert_eq!(guests[0]["missing"].as_array().map(Vec::len), Some(1), "{answer}");
+        assert!(guests[0]["missing"][0].as_str().unwrap().contains("DROPPED_NAME"), "{answer}");
+        assert_eq!(guests[1]["missing"], serde_json::json!([]), "control: the opener grants every name it declares: {answer}");
+        let plain = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string() })).expect("resolves"));
+        assert!(plain.get("guests").is_none(), "control: no option, no guests: {plain}");
+        assert_eq!(guests[0]["found"], serde_json::json!(true), "{answer}");
+        let absent = dir.path().join("absent.orb").display().to_string();
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [absent.clone()] })).expect("an absent release is answered"));
+        assert_eq!(answer["guests"][0]["found"], serde_json::json!(false), "{answer}");
+        assert_eq!(answer["guests"][0]["missing"], serde_json::json!([]), "{answer}");
+        let broken = dir.path().join("broken.orb");
+        std::fs::write(&broken, "{ not a program").unwrap();
+        let broken = broken.display().to_string();
+        let unread = read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [broken.clone()] })).unwrap_err();
+        assert!(unread.message.contains(&broken), "a release that is there but does not read fails the call, naming it: {}", unread.message);
+        let relative = read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": ["apps/x/current/app.orb"] })).unwrap_err();
+        assert!(relative.message.contains("not an absolute path"), "{}", relative.message);
+        let with_text = read(serde_json::json!({ "resolve": true, "path": opener.display().to_string(), "guestPaths": [covered] })).unwrap_err();
+        assert!(with_text.message.contains("`guestPaths` answers with `text: false`"), "{}", with_text.message);
     }
 
     // K2 (EXEC-LOAD-3): the corpus count reads the kernel's check at load through the door the lint input already uses.
