@@ -75,3 +75,71 @@ fn control_the_version_line_keeps_its_shape_so_an_older_std_still_reads_it() {
         "std-orb-packages, std-orb-language and std-orb-mcp parse this line strictly"
     );
 }
+
+/// `project(false)` with its `@almadar/core` link replaced by a directory whose entries link the installed core's,
+/// except a package.json whose `orbLanguage.version` is `language`.
+fn project_with_core_language(language: &str) -> tempfile::TempDir {
+    let dir = project(false);
+    let link = dir.path().join("node_modules/@almadar/core");
+    let installed = std::fs::read_link(&link).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::fs::create_dir_all(&link).unwrap();
+    for entry in std::fs::read_dir(&installed).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != "package.json" {
+            std::os::unix::fs::symlink(entry.path(), link.join(entry.file_name())).unwrap();
+        }
+    }
+    let mut manifest: serde_json::Value =
+        from_json_str(&std::fs::read_to_string(installed.join("package.json")).unwrap()).unwrap();
+    manifest["orbLanguage"]["version"] = serde_json::json!(language);
+    std::fs::write(link.join("package.json"), manifest.to_string()).unwrap();
+    dir
+}
+
+fn next_minor(language: &str) -> String {
+    let parts: Vec<u64> = language.split('.').map(|p| p.parse().unwrap()).collect();
+    format!("{}.{}.0", parts[0], parts[1] + 1)
+}
+
+#[test]
+fn an_orb_reading_a_core_language_newer_than_its_build_names_both_versions() {
+    let newer = next_minor(orbital_lolo::lower::LANGUAGE_BUILT);
+    let dir = project_with_core_language(&newer);
+    let out = orb(dir.path(), &["lower", "a.lolo"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "orb lowered against a newer language: {stderr}");
+    assert!(!stderr.contains("panicked"), "orb panicked instead of refusing: {stderr}");
+    assert!(
+        stderr.contains(&newer) && stderr.contains(orbital_lolo::lower::LANGUAGE_BUILT),
+        "the refusal does not name both languages: {stderr}"
+    );
+}
+
+#[test]
+fn control_an_orb_reading_the_language_it_was_built_against_lowers() {
+    let dir = project_with_core_language(orbital_lolo::lower::LANGUAGE_BUILT);
+    let out = orb(dir.path(), &["lower", "a.lolo"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("ORB_LANGUAGE_DATA_"), "the built language was refused: {stderr}");
+    assert!(!stderr.contains("panicked"), "orb panicked: {stderr}");
+}
+
+#[test]
+fn language_data_packs_and_bundle_print_the_installed_language_as_json() {
+    let dir = project(false);
+    let packs = orb(dir.path(), &["language-data", "packs"]);
+    assert!(packs.status.success(), "language-data packs failed: {}", String::from_utf8_lossy(&packs.stderr));
+    let packs: serde_json::Value = from_json_str(&String::from_utf8_lossy(&packs.stdout)).unwrap();
+    for pack in packs.as_array().expect("packs is an array") {
+        for field in ["package", "version", "language", "vocabulary"] {
+            assert!(pack.get(field).is_some(), "a pack lacks `{field}`: {pack}");
+        }
+    }
+    let bundle = orb(dir.path(), &["language-data", "bundle"]);
+    assert!(bundle.status.success(), "language-data bundle failed: {}", String::from_utf8_lossy(&bundle.stderr));
+    let bundle: serde_json::Value = from_json_str(&String::from_utf8_lossy(&bundle.stdout)).unwrap();
+    assert_eq!(bundle["vocabularies"], packs, "the bundle carries the same packs");
+    assert!(bundle["core"]["patterns"].is_object() || bundle["core"]["patterns"].is_array());
+    assert!(bundle["std"]["operators"].is_object());
+}

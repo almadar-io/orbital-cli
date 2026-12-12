@@ -118,7 +118,7 @@ orbital ModalRecordOrbital {
 
     listens {
       OPEN {
-        id : string
+        id : string!
         row : ModalRecord
       }
         @description "A request to display the modal window."

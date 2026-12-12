@@ -42,7 +42,7 @@ fn compile_frontend(frontend: &str, tag: &str) -> PathBuf {
         .expect("spawn orbital");
     assert!(
         output.status.success(),
-        "compile --frontend {frontend} failed.\nstdout:\n{}\nstderr:\n{}",
+        "compile --frontend {frontend} failed. The ios and android frontends need the native-gpu bundle: run `make ios-native-gpu-bundle` / `make android-native-gpu-bundle` or set ORBITAL_NATIVE_GPU_LIB_DIR.\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );

@@ -39,6 +39,10 @@ pub(crate) struct LogArgs {
     /// Write every span as a Chrome trace to FILE (open it in ui.perfetto.dev)
     #[arg(long, global = true, value_name = "FILE")]
     pub(crate) trace_file: Option<PathBuf>,
+
+    /// Declare the installed package roots immutable for this run: their files are never re-checked for change
+    #[arg(long, global = true)]
+    pub(crate) immutable_packages: bool,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]

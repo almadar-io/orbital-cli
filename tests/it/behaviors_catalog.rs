@@ -226,7 +226,8 @@ fn catalog_decodes_int8_vectors_and_shapes_entries() {
     assert_close(&e["vectors"]["description"], &decoded(&CARD_VECTOR));
     assert_close(&e["vectors"]["capabilities"], &decoded(&CAPABILITY_VECTOR));
     let keys: Vec<&String> = e.as_object().unwrap().keys().collect();
-    assert!(keys.len() == 11, "strict key set, got {keys:?}");
+    assert_eq!(e["importPath"], e["behavior"]);
+    assert!(keys.len() == 12, "strict key set, got {keys:?}");
 }
 
 #[test]
@@ -554,14 +555,14 @@ orbital Probe {
     anchor : string = ""
     done : boolean = false
   }
-  trait ProbeDriver -> ProbeRun [optimistic] {
+  trait ProbeDriver -> ProbeRun {
     initial: idle
     state idle {
       INIT -> idle
         (os/getenv "ALMADAR_VECTORS_DIR" { key: "dir" emit: { success: PROBE_ENV, failure: PROBE_ENV_FAILED } })
-      PROBE_ENV -> idle when (!= (default @payload.value "") "")
+      PROBE_ENV -> idle when (!= (default @payload.value.value "") "")
         (emit VECTOR_WRITE { path: "m.vec", anchor: "env", model: "m", records: [{ text: "alpha", vector: [0.5, 0.25, -0.5, 1.0] }, { text: "beta", vector: [0.1, 0.2, 0.3, 0.4] }] })
-      PROBE_ENV -> idle when (== (default @payload.value "") "")
+      PROBE_ENV -> idle when (== (default @payload.value.value "") "")
         (emit VECTOR_WRITE { path: "m.vec", anchor: "home", model: "m", records: [{ text: "alpha", vector: [0.5, 0.25, -0.5, 1.0] }, { text: "beta", vector: [0.1, 0.2, 0.3, 0.4] }] })
       PROBE_ENV_FAILED -> idle
       VECTOR_WRITTEN -> idle
@@ -569,11 +570,11 @@ orbital Probe {
     }
     emits {
       VECTOR_WRITE -> external { path : string!  anchor : string!  model : string!  records : [{ text : string!, vector : [number]! }]! }
-      PROBE_ENV { key : string  value : string }
+      PROBE_ENV { key : string  value : { value : string }! }
       PROBE_ENV_FAILED { error : string!  kind : string }
     }
     listens {
-      PROBE_ENV { key : string  value : string }
+      PROBE_ENV { key : string  value : { value : string }! }
       PROBE_ENV_FAILED { error : string!  kind : string }
       Writer.VectorWrite.VECTOR_WRITTEN -> VECTOR_WRITTEN
       VECTOR_WRITTEN { path : string!  count : number! }

@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 /// What the update program needs to load, in install order.
 pub(crate) const BOOT_PACKAGES: [&str; 2] = [CORE_PACKAGE, STD_PACKAGE];
 const REGISTRY: &str = "https://registry.npmjs.org";
+/// The variables naming another npm registry, read by std-orb-packages as well: its host, port and TLS choice.
+const REGISTRY_ENV: [&str; 3] = ["ORB_REGISTRY_HOST", "ORB_REGISTRY_PORT", "ORB_REGISTRY_TLS"];
 const LOCKFILE: &str = "orb.lock.json";
 const MAX_TARBALL: usize = 512 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
@@ -171,7 +173,7 @@ fn stable(version: &str) -> Option<(u64, u64, u64)> {
 
 /// The newest stable, non-deprecated version of the packument that meets `need`; a version declaring no language, an
 /// unreadable one or no integrity is never picked.
-fn pick(name: &str, packument: &str, need: &Need<'_>) -> anyhow::Result<Pin> {
+fn pick(name: &str, packument: &str, need: &Need<'_>, registry: &str) -> anyhow::Result<Pin> {
     let packument: Packument = orbital_core::json_value::from_json_str(packument).with_context(|| format!("{name}: the registry answer is not a packument"))?;
     packument
         .versions
@@ -183,8 +185,8 @@ fn pick(name: &str, packument: &str, need: &Need<'_>) -> anyhow::Result<Pin> {
         .max_by_key(|(key, _)| *key)
         .map(|(_, pin)| pin)
         .ok_or_else(|| match need {
-            Need::Reads => anyhow!("ORB_BOOTSTRAP_NO_COMPATIBLE: no stable version of {name} on {REGISTRY} provides a language this orb reads ({LANGUAGE_READS})"),
-            Need::Language(language) => anyhow!("ORB_BOOTSTRAP_NO_COMPATIBLE: no stable version of {name} on {REGISTRY} declares a language range that admits language {language}"),
+            Need::Reads => anyhow!("ORB_BOOTSTRAP_NO_COMPATIBLE: no stable version of {name} on {registry} provides a language this orb reads ({LANGUAGE_READS})"),
+            Need::Language(language) => anyhow!("ORB_BOOTSTRAP_NO_COMPATIBLE: no stable version of {name} on {registry} declares a language range that admits language {language}"),
         })
 }
 
@@ -251,8 +253,38 @@ fn remove_dir_if_present(path: &Path) -> anyhow::Result<()> {
     }
 }
 
-fn get(url: &str, accept: &str) -> Result<Vec<u8>, String> {
-    if !url.starts_with("https://") {
+/// The registry origin: the one `ORB_REGISTRY_HOST`, `ORB_REGISTRY_PORT` and `ORB_REGISTRY_TLS` name (`true` or `false`),
+/// else npm's. A host named with a port that is not 1 to 65535 or a TLS choice that is not true or false is refused.
+fn registry_origin(host: Option<&str>, port: Option<&str>, tls: Option<&str>) -> Result<String, String> {
+    let [host_var, port_var, tls_var] = REGISTRY_ENV;
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return Ok(REGISTRY.to_string());
+    };
+    let port_text = port.unwrap_or("").trim();
+    let port = port_text
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p > 0 && port_text.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| format!("ORB_PACKAGE_REGISTRY: {host_var} is set, and {port_var} is not a port from 1 to 65535: {port_text:?}"))?;
+    let tls = match tls.unwrap_or("").trim() {
+        "true" => true,
+        "false" => false,
+        other => return Err(format!("ORB_PACKAGE_REGISTRY: {host_var} is set, and {tls_var} is not true or false: {other:?}")),
+    };
+    let default_port = if tls { 443 } else { 80 };
+    let scheme = if tls { "https" } else { "http" };
+    Ok(if port == default_port { format!("{scheme}://{host}") } else { format!("{scheme}://{host}:{port}") })
+}
+
+/// The registry origin of this run's environment.
+fn registry() -> anyhow::Result<String> {
+    let [host, port, tls] = REGISTRY_ENV.map(|name| std::env::var(name).ok());
+    registry_origin(host.as_deref(), port.as_deref(), tls.as_deref()).map_err(|e| anyhow!(e))
+}
+
+/// An https URL, or one under the registry origin (which the environment may name over plain http).
+fn get(url: &str, accept: &str, registry: &str) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://") && !url.starts_with(&format!("{registry}/")) {
         return Err(format!("{url} is not an https URL"));
     }
     let response = ureq::get(url).set("accept", accept).call().map_err(|e| match e {
@@ -294,15 +326,15 @@ pub(crate) fn newer_orb(store: &Path, package: &str, own: &str) -> Option<PathBu
 }
 
 /// The registry's packument of `name`, as text.
-fn packument(name: &str) -> anyhow::Result<String> {
-    let url = format!("{REGISTRY}/{}", name.replace('/', "%2f"));
-    let bytes = get(&url, "application/json").map_err(|e| anyhow!("{name}: {e}"))?;
+fn packument(name: &str, registry: &str) -> anyhow::Result<String> {
+    let url = format!("{registry}/{}", name.replace('/', "%2f"));
+    let bytes = get(&url, "application/json", registry).map_err(|e| anyhow!("{name}: {e}"))?;
     String::from_utf8(bytes).map_err(|_| anyhow!("{name}: the registry answer is not text"))
 }
 
 /// Download `pin` and swap it in under `dir`; the file count.
-fn install(pin: &Pin, dir: &Path) -> anyhow::Result<usize> {
-    let tarball = get(&pin.url, "application/octet-stream").map_err(|e| anyhow!("{}@{}: {e}", pin.name, pin.version))?;
+fn install(pin: &Pin, dir: &Path, registry: &str) -> anyhow::Result<usize> {
+    let tarball = get(&pin.url, "application/octet-stream", registry).map_err(|e| anyhow!("{}@{}: {e}", pin.name, pin.version))?;
     unpack(pin, &tarball, dir)
 }
 
@@ -313,6 +345,7 @@ fn install(pin: &Pin, dir: &Path) -> anyhow::Result<usize> {
 /// counts, in install order.
 pub(crate) fn repair(dirs: &[&Path], store: &Path) -> anyhow::Result<Vec<(Pin, usize)>> {
     let start = dirs.first().copied().unwrap_or(store);
+    let registry = registry()?;
     let core_language = || {
         orbital_core::language_data::installed_language(start, store)
             .map_err(|e| anyhow!("the installed {CORE_PACKAGE} does not answer its language: {e}"))
@@ -330,7 +363,7 @@ pub(crate) fn repair(dirs: &[&Path], store: &Path) -> anyhow::Result<Vec<(Pin, u
             }
         }
         if let Some((pin, dir)) = found {
-            let count = install(&pin, &dir)?;
+            let count = install(&pin, &dir, &registry)?;
             let meets = installed_contract(&dir, name)?.is_some_and(|c| c.meets(&need));
             installed.push((pin, count));
             if meets {
@@ -338,8 +371,8 @@ pub(crate) fn repair(dirs: &[&Path], store: &Path) -> anyhow::Result<Vec<(Pin, u
             }
             target = dir;
         }
-        let pin = pick(name, &packument(name)?, &need)?;
-        let count = install(&pin, &target)?;
+        let pin = pick(name, &packument(name, &registry)?, &need, &registry)?;
+        let count = install(&pin, &target, &registry)?;
         record(&target, &pin)?;
         installed.push((pin, count));
     }
@@ -351,8 +384,8 @@ pub(crate) fn repair(dirs: &[&Path], store: &Path) -> anyhow::Result<Vec<(Pin, u
         }
         swept.push(dir);
         for name in predating(dir)? {
-            let pin = pick(&name, &packument(&name)?, &Need::Language(&language))?;
-            let count = install(&pin, dir)?;
+            let pin = pick(&name, &packument(&name, &registry)?, &Need::Language(&language), &registry)?;
+            let count = install(&pin, dir, &registry)?;
             record(dir, &pin)?;
             installed.push((pin, count));
         }
@@ -446,10 +479,10 @@ mod tests {
             "18.0.0": { "version": "18.0.0", "orb": { "language": "^2" }, "dist": { "tarball": "https://r/std-18.tgz", "integrity": "sha512-e" } },
             "18.1.0": { "version": "18.1.0", "orb": { "compiler": ">=19.0.0" }, "dist": { "tarball": "https://r/std-181.tgz", "integrity": "sha512-f" } }
         } }"#;
-        let pin = pick(STD_PACKAGE, packument, &Need::Language("1.11.0")).unwrap();
+        let pin = pick(STD_PACKAGE, packument, &Need::Language("1.11.0"), REGISTRY).unwrap();
         assert_eq!((pin.version.as_str(), pin.url.as_str(), pin.integrity.as_str()), ("17.0.0", "https://r/std-17.tgz", "sha512-b"));
-        assert_eq!(pick(STD_PACKAGE, packument, &Need::Language("1.9.0")).unwrap().version, "16.0.0", "control: an older language gets the version its range admits");
-        assert!(pick(STD_PACKAGE, packument, &Need::Language("3.0.0")).unwrap_err().to_string().starts_with("ORB_BOOTSTRAP_NO_COMPATIBLE"));
+        assert_eq!(pick(STD_PACKAGE, packument, &Need::Language("1.9.0"), REGISTRY).unwrap().version, "16.0.0", "control: an older language gets the version its range admits");
+        assert!(pick(STD_PACKAGE, packument, &Need::Language("3.0.0"), REGISTRY).unwrap_err().to_string().starts_with("ORB_BOOTSTRAP_NO_COMPATIBLE"));
     }
 
     #[test]
@@ -460,7 +493,7 @@ mod tests {
             "13.0.0": { "version": "13.0.0", "orbLanguage": { "version": "2.0.0" }, "dist": { "tarball": "https://r/core-13.tgz", "integrity": "sha512-i" } },
             "14.0.0": { "version": "14.0.0", "orbLanguage": { "compiler": ">=17.0.0" }, "dist": { "tarball": "https://r/core-14.tgz", "integrity": "sha512-j" } }
         } }"#;
-        assert_eq!(pick(CORE_PACKAGE, core, &Need::Reads).unwrap().version, "12.0.0", "a language outside LANGUAGE_READS or none at all is never picked");
+        assert_eq!(pick(CORE_PACKAGE, core, &Need::Reads, REGISTRY).unwrap().version, "12.0.0", "a language outside LANGUAGE_READS or none at all is never picked");
     }
 
     #[test]
@@ -480,11 +513,36 @@ mod tests {
 
     #[test]
     fn only_https_urls_are_fetched_and_stable_versions_are_whole_triples() {
-        assert!(get("http://registry.example/std.tgz", "application/json").unwrap_err().contains("not an https URL"));
+        assert!(get("http://registry.example/std.tgz", "application/json", REGISTRY).unwrap_err().contains("not an https URL"));
         assert_eq!(stable("17.0.0"), Some((17, 0, 0)));
         assert_eq!(stable("17.0.0-rc.1"), None);
         assert_eq!(stable("17.0"), None);
         assert_eq!(stable("17.0.0.1"), None);
+    }
+
+    #[test]
+    fn the_registry_is_the_origin_the_three_variables_name_else_npm() {
+        assert_eq!(registry_origin(None, None, None).unwrap(), REGISTRY);
+        assert_eq!(registry_origin(Some(" "), Some("1"), Some("x")).unwrap(), REGISTRY);
+        assert_eq!(registry_origin(Some("127.0.0.1"), Some("4873"), Some("false")).unwrap(), "http://127.0.0.1:4873");
+        assert_eq!(registry_origin(Some("mirror.example"), Some("443"), Some("true")).unwrap(), "https://mirror.example");
+        assert_eq!(registry_origin(Some("mirror.example"), Some("80"), Some("false")).unwrap(), "http://mirror.example");
+    }
+
+    #[test]
+    fn edge_a_named_registry_with_a_bad_port_or_tls_is_refused_by_name() {
+        for (port, tls, var) in [(None, Some("false"), "ORB_REGISTRY_PORT"), (Some("0"), Some("false"), "ORB_REGISTRY_PORT"), (Some("70000"), Some("false"), "ORB_REGISTRY_PORT"), (Some("+80"), Some("false"), "ORB_REGISTRY_PORT"), (Some("4873"), None, "ORB_REGISTRY_TLS"), (Some("4873"), Some("yes"), "ORB_REGISTRY_TLS")] {
+            let err = registry_origin(Some("127.0.0.1"), port, tls).unwrap_err();
+            assert!(err.starts_with("ORB_PACKAGE_REGISTRY") && err.contains(var), "{port:?} {tls:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_plain_http_url_is_fetched_only_under_the_registry_the_environment_names() {
+        assert!(get("http://127.0.0.1:1/std.tgz", "application/json", REGISTRY).unwrap_err().contains("not an https URL"));
+        assert!(get("http://elsewhere:1/std.tgz", "application/json", "http://127.0.0.1:1").unwrap_err().contains("not an https URL"));
+        let under = get("http://127.0.0.1:1/std.tgz", "application/json", "http://127.0.0.1:1").unwrap_err();
+        assert!(!under.contains("not an https URL"), "{under}");
     }
 
     fn installed(dir: &Path, name: &str, manifest: serde_json::Value) {

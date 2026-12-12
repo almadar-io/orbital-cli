@@ -10,6 +10,7 @@ mod live_registry;
 mod lolo_parse_error_hints;
 mod native_shell_mixed_resolved_schema;
 mod native_shell_resolved_schema;
+mod os_grants_cold_warm;
 mod relative_lolo_imports;
 mod resolve_catalogs;
 mod resolve_child;

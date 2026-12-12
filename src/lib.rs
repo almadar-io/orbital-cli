@@ -51,7 +51,7 @@ impl std::error::Error for Exit {}
 /// Available shell types for code generation
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ShellRenderer {
-    /// The shared Dioxus/Blitz/WGPU renderer the Android shell packages (renderers/native)
+    /// The orbital-canvas GPU renderer the phone shells package (renderers/native); the only one
     NativeGpu,
 }
 
@@ -61,9 +61,9 @@ pub enum ShellType {
     Typescript,
     /// Rust native host running the served program on the kernel, plus Dioxus and TUI clients
     Rust,
-    /// Native Android application with Jetpack Compose
+    /// Native Android app whose pages orbital-canvas draws on the GPU (Rasm)
     Android,
-    /// Native iOS application with SwiftUI
+    /// Native iOS app whose pages orbital-canvas draws on the GPU (Rasm)
     Ios,
     /// Chrome extension (Manifest V3) hosting the program in its service worker
     ChromeExtension,
@@ -105,6 +105,13 @@ pub enum ShellMode {
     Server,
 }
 
+/// What `orb language-data` prints.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum LanguageDataKind {
+    Packs,
+    Bundle,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Run a long-lived program: boot it on the substrate host, mount INIT, and keep it
@@ -112,6 +119,13 @@ enum Commands {
     Run {
         /// The `.lolo`/`.orb` program.
         program: PathBuf,
+    },
+    /// Print the installed language data as JSON: `packs` is every installed vocabulary pack, `bundle` the whole
+    /// language bundle a host without `node_modules` installs; read from the working directory and the user store.
+    #[command(name = "language-data")]
+    LanguageData {
+        #[arg(value_enum)]
+        what: LanguageDataKind,
     },
     /// Internal: answer one `program/eval { generate }` (its options on stdin) as a child of the orb that asked (P-049).
     #[command(name = "__generate", hide = true)]
@@ -176,6 +190,9 @@ pub fn run() -> anyhow::Result<()> {
     }
     let _ = orbital_core::language_data::register_host_release(env!("CARGO_PKG_VERSION"));
     let (log, args) = utils::terminal::split_log_args(&raw)?;
+    if log.immutable_packages {
+        declare_immutable_packages()?;
+    }
     let terminal = utils::terminal::init(&log);
     orbital_compiler::loader::register_source_lowerer(|path, _, _| lower_lolo_file(path));
     orbital_compiler::phases::reflect::register_trait_describer(describe_trait_value);
@@ -198,6 +215,19 @@ pub fn run() -> anyhow::Result<()> {
             None => Err(e),
         },
     }
+}
+
+/// `--immutable-packages`: the installed package roots (this directory's and the user store's) are declared unchanging for the run.
+fn declare_immutable_packages() -> anyhow::Result<()> {
+    let cwd = std::env::current_dir()?;
+    let mut roots = Vec::new();
+    for package in commands::program_host::discover_packages(&cwd)? {
+        if let Ok(canonical) = package.root.canonicalize() {
+            roots.push(canonical);
+        }
+        roots.push(package.root);
+    }
+    orbital_core::read_set::declare_immutable_roots(roots).map_err(|_| anyhow::anyhow!("the immutable package roots were already declared"))
 }
 
 /// Run the command `args` names and answer its exit code.
@@ -276,6 +306,10 @@ fn run_command(args: &[String]) -> anyhow::Result<i32> {
 fn dispatch(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Some(Commands::Run { program }) => commands::program_command::run_program(&program),
+        Some(Commands::LanguageData { what }) => {
+            println!("{}", commands::dev::language_data_json(what)?);
+            Ok(())
+        }
         Some(Commands::GenerateChild) => {
             let mut options = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut options)?;
