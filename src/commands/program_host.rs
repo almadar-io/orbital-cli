@@ -464,11 +464,11 @@ fn guest_specs(value: &Value, found: &mut Vec<String>) {
 /// The env, net and fs grants of `schema`'s program, the three kinds `program/open` holds a guest to the opener's for.
 fn guest_checked_grants(schema: &orbital_core::OrbitalSchema) -> orbital_core::runtime::os_grants::OsGrants {
     let all = schema.program_os_grants();
-    orbital_core::runtime::os_grants::OsGrants { fs: all.fs, net: all.net, env: all.env, ..Default::default() }
+    orbital_core::runtime::os_grants::OsGrants { fs: all.fs, exec: all.exec, net: all.net, env: all.env, ..Default::default() }
 }
 
-/// The hosts-style `guests` fact (G-CROSS-709): every guest the program names with `(behavior/ref "<spec>")`, the env, net and fs
-/// its program declares, and what of those the opener's own grants do not cover (the kernel's `covers` check). Each of
+/// The hosts-style `guests` fact (G-CROSS-709): every guest the program names with `(behavior/ref "<spec>")`, the env, net, fs and exec
+/// its program declares, and what of those (env, net, fs and exec) the opener's own grants do not cover (the kernel's `covers` check). Each of
 /// `paths` (a release the opener would open, G-CROSS-1096) is answered after them by the same check, its path as `spec`;
 /// `found` is false, with nothing declared or missing, when no file is at the path.
 fn guests_fact(path: &Path, opener: &orbital_core::OrbitalSchema, program: &Value, named: bool, paths: &[String]) -> anyhow::Result<Value> {
@@ -3052,6 +3052,9 @@ orbital O {
         };
         let lacking = release("lacking", "\"DROPPED_NAME\", \"SHARED_NAME\"");
         let covered = release("covered", "\"SHARED_NAME\"");
+        let spawning = dir.path().join("spawning.lolo");
+        std::fs::write(&spawning, std::fs::read_to_string(&covered).unwrap().replace("app covered [", "app spawning [\n  exec: [\"git\"],")).unwrap();
+        let spawning = spawning.display().to_string();
         let opener = dir.path().join("opener.lolo");
         std::fs::write(&opener, "app opener [\n  version: \"1.0.0\",\n  env: [\"SHARED_NAME\"]\n]\n\norbital Desk {\n  entity Row [runtime] {\n    id : string!\n  }\n  trait Open -> Row {\n    initial: idle\n    state idle {\n      INIT -> idle\n    }\n  }\n  page \"/\" as Home -> Open\n}\n").unwrap();
         let read = |options: serde_json::Value| ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(options).unwrap()]);
@@ -3065,6 +3068,9 @@ orbital O {
         let plain = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string() })).expect("resolves"));
         assert!(plain.get("guests").is_none(), "control: no option, no guests: {plain}");
         assert_eq!(guests[0]["found"], serde_json::json!(true), "{answer}");
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [spawning.clone()] })).expect("resolves"));
+        assert_eq!(answer["guests"][0]["missing"].as_array().map(Vec::len), Some(1), "{answer}");
+        assert!(answer["guests"][0]["missing"][0].as_str().unwrap().starts_with("exec "), "{answer}");
         let absent = dir.path().join("absent.orb").display().to_string();
         let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [absent.clone()] })).expect("an absent release is answered"));
         assert_eq!(answer["guests"][0]["found"], serde_json::json!(false), "{answer}");
