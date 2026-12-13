@@ -683,6 +683,17 @@ fn resolve_options(path: &Path, references: bool) -> (orbital_compiler::Compiler
     (options, key)
 }
 
+/// The program at `path` with every trait's `@config` reads left as written, resolved for the prover alone: it is not
+/// stored, and its lazy behaviors do not touch the shared lazy cache.
+pub(crate) fn resolved_file_for_prover(path: &Path) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
+    let mut options = orbital_compiler::CompilerOptions::from_env();
+    let session = orbital_compiler::phases::inline::InlineSession::default();
+    session.keep_config_reads();
+    options.inline.session = Some(session);
+    let key = (path.to_path_buf(), format!("{}+config-reads", settings_key(&options)));
+    resolve_uncached(key, &options, path, false)
+}
+
 /// [`resolved_file`] once more after a lazy page it named left the lazy cache: the program is resolved again.
 fn resolved_file_again(path: &Path) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
     let options = orbital_compiler::CompilerOptions::from_env();

@@ -1316,18 +1316,16 @@ fn value_continued_past_first_term_hint(source: &str, line: usize) -> Option<(St
     }
 }
 
-const EFFECT_HEADS: [&str; 11] = [
+const EFFECT_HEADS: [&str; 9] = [
     "render-ui",
     "set",
     "emit",
     "persist",
     "fetch",
-    "fetch-stream",
     "navigate",
     "notify",
     "log",
     "call-service",
-    "send-server",
 ];
 
 /// A bare effect keyword where TRAIT members are expected — `render-ui main {`

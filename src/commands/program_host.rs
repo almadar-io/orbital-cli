@@ -1550,6 +1550,7 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
                 std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
                 orbital_core::KernelConfig { clock: Some(clock.dispatch_clock()), test_hosts: true, ..Default::default() },
             );
+            replay_kernel.set_os_anchors(orbital_core::runtime::os_host::OsAnchors::of_process());
             if !lazy.is_empty() {
                 lazy_dir = crate::commands::dev::scratch_dir("orbital-replay-lazy-")?;
                 orbital_compiler::phases::lazy::write_resolved_lazy(lazy_dir.path(), &lazy)?;
@@ -1620,7 +1621,7 @@ impl ProgramHost {
             let options = Options::of(op, &options)?;
             options.only("path", &["path"])?;
             let path = options.absolute("path", "path")?;
-            entry = super::dev::resolved_file(&path).map_err(|e| failure(format!("{op}: {e}")))?;
+            entry = super::dev::resolved_file_for_prover(&path).map_err(|e| failure(format!("{op}: {e}")))?;
             entry.schema()
         };
         serialized(&orbital_core::proof::prove_report(schema))
