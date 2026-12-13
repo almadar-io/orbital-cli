@@ -118,9 +118,16 @@ fn program_file(
 }
 
 /// The written `.orb` files `orb compile` validates: every one except the lazy children a written program names in
-/// in its `lazyPages` (an `orbRef` is served from the program's folder or a folder above it, within the output), which
-/// were validated whole with that program before the split.
+/// in its `lazyPages` (an `orbRef` is served from the program's folder or a folder above it, within the output) and a
+/// client projection (`_metadata.projection` is `"client"`, EXEC-ENDPOINT-5), both validated whole with the program
+/// before the split.
 fn orbs_to_validate(output: &Path, files: &[String]) -> Vec<String> {
+    let is_projection = |f: &&String| {
+        std::fs::read_to_string(output.join(f.as_str()))
+            .ok()
+            .and_then(|text| orbital_core::json_value::program_from_json::<serde_json::Value>(text.as_bytes()).ok())
+            .is_some_and(|program| program.pointer("/_metadata/projection").and_then(serde_json::Value::as_str) == Some("client"))
+    };
     let orbs: Vec<&String> = files.iter().filter(|f| f.ends_with(".orb")).collect();
     let children: std::collections::HashSet<PathBuf> = orbs
         .iter()
@@ -140,7 +147,7 @@ fn orbs_to_validate(output: &Path, files: &[String]) -> Vec<String> {
         })
         .flatten()
         .collect();
-    orbs.into_iter().filter(|f| !children.contains(&output.join(f))).cloned().collect()
+    orbs.into_iter().filter(|f| !children.contains(&output.join(f)) && !is_projection(f)).cloned().collect()
 }
 
 /// `orb compile` writes only programs that pass `orb validate`: the source before anything is generated, then every
@@ -461,6 +468,24 @@ mod tests {
             checked,
             vec!["public/assets/program.orb".to_string(), "public/lazy/Other.orb".to_string()],
             "the named child was validated whole with its program; control: a file no program names is still checked"
+        );
+    }
+
+    #[test]
+    fn a_written_client_projection_is_not_validated_again_as_a_source_program() {
+        let root = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(root.path().join("public/assets")).unwrap();
+        std::fs::write(
+            root.path().join("public/assets/program.orb"),
+            r#"{"name":"app","orbitals":[{"name":"Night","entity":{"name":"Night","fields":[]},"traits":[]}],"_metadata":{"projection":"client"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("public/assets/server.orb"), r#"{"name":"app","orbitals":[]}"#).unwrap();
+        let files: Vec<String> = ["public/assets/program.orb", "public/assets/server.orb"].map(String::from).to_vec();
+        assert_eq!(
+            orbs_to_validate(root.path(), &files),
+            vec!["public/assets/server.orb".to_string()],
+            "the client projection was validated whole with its program; control: a program with no projection mark is still checked"
         );
     }
 
