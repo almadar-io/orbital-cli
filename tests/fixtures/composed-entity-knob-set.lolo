@@ -37,11 +37,20 @@ orbital PlantCareOrbital {
     }
   }
 
-  trait PlantStats = StatBand.traits.StatsItemStats -> PlantCareView {
+  trait PlantStatsModel = StatBand.traits.StatsItemModel -> PlantCareView {
     config {
       rowEntity: Plant
-      statsLook: kpi-tiles
       metrics: [{ aggregation: count, label: "Plants" }]
+    }
+  }
+
+  trait PlantStats = StatBand.traits.StatsItemStats -> PlantCareView {
+    listens {
+      PlantStatsModel.STATS_SCENE -> STATS_SCENE
+    }
+
+    config {
+      statsLook: kpi-tiles
     }
   }
 

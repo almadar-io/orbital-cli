@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{SourcePosition, ValidationJsonError, ValidationJsonOutput, ValidationJsonWarning, ValidationStats};
 use orbital_compiler::phases::validation::report::{
-    passes, prepare_parsed, report_with_findings, validate_parsed, CoreParts, Finding, FindingSeverity, ProgramFinding, Report,
+    passes, prepare_held, prepare_parsed, report_with_findings, validate_held, validate_parsed, CoreParts, HeldResolution, Finding, FindingSeverity, ProgramFinding, Report,
     SourceLocator, SourcePosition as Position, SourceSpan, ValidationInput,
 };
 
@@ -199,19 +199,23 @@ fn prepare(path: &std::path::Path, patterns_path: Option<&std::path::Path>, serv
             _ => orbital_compiler::SchemaLanguage::English,
         };
         let locator = source_map.as_ref().map(LoloLocator);
-        let parts = prepare_parsed(
-            ValidationInput {
-                schema,
-                resources_beside: Some(path),
-                locator: locator.as_ref().map(|l| l as &dyn SourceLocator),
-                language,
-                path,
-                extra_patterns,
-                service_registry,
-                program_findings: &[],
-            },
-            &options,
-        )
+        let input = ValidationInput {
+            schema,
+            resources_beside: Some(path),
+            locator: locator.as_ref().map(|l| l as &dyn SourceLocator),
+            language,
+            path,
+            extra_patterns,
+            service_registry,
+            program_findings: &[],
+        };
+        let parts = match crate::commands::dev::held_resolution(path) {
+            Some((program, diagnostics, reads)) => {
+                reads.replay();
+                prepare_held(input, HeldResolution { program, diagnostics: &diagnostics }, &options)
+            }
+            None => prepare_parsed(input, &options),
+        }
         .ok()?;
         Some((content, source_map, parts))
     })();
@@ -261,6 +265,24 @@ pub(crate) fn findings_report(
     services_path: Option<&std::path::Path>,
     program_findings: &[ProgramFinding],
 ) -> anyhow::Result<Report> {
+    findings_report_reading(path, patterns_path, services_path, program_findings, Resolution::Held)
+}
+
+/// Which resolution a report reads: the one held for the program where it was read, or its own.
+#[derive(Clone, Copy, PartialEq)]
+enum Resolution {
+    Held,
+    #[cfg(test)]
+    Own,
+}
+
+fn findings_report_reading(
+    path: &std::path::Path,
+    patterns_path: Option<&std::path::Path>,
+    services_path: Option<&std::path::Path>,
+    program_findings: &[ProgramFinding],
+    resolution: Resolution,
+) -> anyhow::Result<Report> {
     if let Some(refused) = language_data_finding() {
         return Ok(Report::refused(refused));
     }
@@ -283,19 +305,21 @@ pub(crate) fn findings_report(
         _ => orbital_compiler::SchemaLanguage::English,
     };
     let locator = source_map.as_ref().map(LoloLocator);
-    let mut report = validate_parsed(
-        ValidationInput {
-            schema,
-            resources_beside: Some(path),
-            locator: locator.as_ref().map(|l| l as &dyn SourceLocator),
-            language,
-            path,
-            extra_patterns,
-            service_registry,
-            program_findings,
-        },
-        &options,
-    );
+    let input = ValidationInput {
+        schema,
+        resources_beside: Some(path),
+        locator: locator.as_ref().map(|l| l as &dyn SourceLocator),
+        language,
+        path,
+        extra_patterns,
+        service_registry,
+        program_findings,
+    };
+    let held = (resolution == Resolution::Held).then(|| crate::commands::dev::held_resolution(path)).flatten();
+    let mut report = match held {
+        Some((program, diagnostics, _)) => validate_held(input, HeldResolution { program, diagnostics: &diagnostics }, &options),
+        None => validate_parsed(input, &options),
+    };
     let mut warnings = source_findings(&content);
     warnings.append(&mut report.warnings);
     report.warnings = warnings;
@@ -372,6 +396,59 @@ mod tests {
         assert!(found[0].suggestion.as_deref().unwrap_or("").contains("orb reference appheader"), "{:?}", found[0].suggestion);
         let bare = source_findings(&format!("app Foo\n{BODY}"));
         assert!(bare[0].message.starts_with("the app header declares no `description:`"), "control: a header without a description keeps its own wording");
+    }
+
+    /// The program's inline passes while `run` runs on this thread, and what `run` answered.
+    fn counting_inlines<R>(run: impl FnOnce() -> R) -> (R, usize) {
+        use tracing_subscriber::layer::SubscriberExt;
+        struct Inlines(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Inlines {
+            fn on_new_span(&self, attrs: &tracing::span::Attributes<'_>, _: &tracing::span::Id, _: tracing_subscriber::layer::Context<'_, S>) {
+                if attrs.metadata().name() == "inline" {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(Inlines(std::sync::Arc::clone(&count)));
+        let answer = tracing::subscriber::with_default(subscriber, run);
+        (answer, count.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn program_beside_std(fixture: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(fixture);
+        let dir = tempfile::tempdir_in(source.parent().expect("fixtures")).expect("tmp");
+        let file = dir.path().join(fixture);
+        std::fs::copy(&source, &file).expect("copy");
+        (dir, file)
+    }
+
+    #[test]
+    fn validating_a_program_the_lint_already_read_inlines_it_no_second_time() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let (_dir, file) = program_beside_std("composed-entity-knob-set.lolo");
+        let (read, inlines) = counting_inlines(|| crate::commands::dev::resolved_file(&file).map(|_| ()));
+        read.expect("the lint reads the program");
+        assert!(inlines > 0, "control: reading the program inlines it");
+        let (report, inlines) = counting_inlines(|| prepared_validation_report(&file, None, None, false).expect("report"));
+        assert!(report.valid, "{:?}", report.errors);
+        let serving = orbital_core::runtime::memory_release::serving();
+        assert_eq!(inlines == 0, !serving, "validation reads the resolution the lint read; a server holds none and inlines its own");
+    }
+
+    #[test]
+    fn a_reused_resolution_reports_what_a_second_one_reports() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let codes = |r: &Report| (format!("{:?}", r.errors), format!("{:?}", r.warnings));
+        for fixture in ["compile-invalid.lolo", "emit-null-literal.lolo", "composed-entity-knob-set.lolo", "composed-entity-knob-unset.lolo"] {
+            let (_dir, file) = program_beside_std(fixture);
+            let own = findings_report_reading(&file, None, None, &[], Resolution::Own).expect("report");
+            crate::commands::dev::resolved_file(&file).expect("the lint reads the program");
+            let (held, inlines) = counting_inlines(|| findings_report_reading(&file, None, None, &[], Resolution::Held).expect("report"));
+            assert_eq!(codes(&held), codes(&own), "{fixture}");
+            let serving = orbital_core::runtime::memory_release::serving();
+            assert_eq!(inlines == 0, !serving, "{fixture}: the report read the held resolution, unless serving");
+        }
     }
 
     #[test]
