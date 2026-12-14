@@ -2115,7 +2115,7 @@ impl ProgramHost {
         let path = reflect::behavior_source_path(behavior)
             .map_err(|e| failure(format!("behavior/resolve: {e}")))?;
         match resolved_lazy_program(&path, file) {
-            Ok(program) => from_json(program),
+            Ok(program) => Ok(program),
             Err(LazyRead::NotFound(message)) => Err(orbital_core::runtime::agent_ports::guest_failure(
                 orbital_core::runtime::os::OsErrorKind::NotFound,
                 format!("behavior/resolve: {message}"),
@@ -2155,12 +2155,12 @@ impl std::fmt::Display for LazyRead {
 
 /// The `uses lazy` program of the resolved program at `path` whose file is `file`, as the kernel names a nested child
 /// (its path joined to its importer's folder), read from the lazy cache one page at a time.
-fn resolved_lazy_program(path: &Path, file: &str) -> Result<serde_json::Value, LazyRead> {
+fn resolved_lazy_program(path: &Path, file: &str) -> Result<Value, LazyRead> {
     let mut program = crate::commands::dev::resolved_lazy_page(path, file)
         .map_err(LazyRead::Failed)?
         .ok_or_else(|| LazyRead::NotFound(format!("{} has no lazy page whose file is `{file}`", path.display())))?;
     orbital_core::schema::normalize_fn_shapes(&mut program);
-    serde_json::to_value(&program).map_err(|e| LazyRead::Failed(e.into()))
+    orbital_core::value_serialize::to_value(&program).map_err(|e| LazyRead::Failed(anyhow::anyhow!(e.to_string())))
 }
 
 /// A resolved program is mounted by a browser kernel, which has no installed core: it carries the client metadata
@@ -3384,7 +3384,7 @@ orbital O {
         let file = program_with_lazy_child(dir.path(), true);
         let with = json(&resolved_behavior_program(&file, "pkg/with").expect("resolves"));
         let orb_ref = with["lazyPages"][0]["orbRef"].as_str().expect("the lazy page names its file").to_string();
-        let child = resolved_lazy_program(&file, &orb_ref).expect("the child resolves");
+        let child = json(&resolved_lazy_program(&file, &orb_ref).expect("the child resolves"));
         assert!(child["orbitals"].as_array().is_some_and(|o| o.iter().any(|o| o["name"] == "Kid")), "{child}");
         let missing = resolved_lazy_program(&file, "lazy/Nowhere.orb").expect_err("an unknown file is refused");
         assert!(missing.to_string().contains("lazy/Nowhere.orb"), "{missing}");
