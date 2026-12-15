@@ -53,11 +53,20 @@ fn request(
     options: &GenerateOptions,
     shell_options: BTreeMap<String, Value>,
 ) -> GenerateRequest {
+    let mut islands = Vec::new();
+    for program in resolved.iter().chain(lazy.iter().map(|lazy| &lazy.program)) {
+        for spec in orbital_compiler::island::islands_of(program) {
+            if islands.iter().all(|kept: &orbital_core::ir::step::island::IslandSpec| kept.key != spec.key) {
+                islands.push(spec);
+            }
+        }
+    }
     GenerateRequest {
         ir_version: IR_VERSION,
         module: module.clone(),
         resolved,
         lazy,
+        islands,
         served,
         source_path: Some(source_path.to_path_buf()),
         write: options.write_options(),
