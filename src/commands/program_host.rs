@@ -58,6 +58,7 @@ struct PrintRequest {
     unit: Option<String>,
     out: Option<PathBuf>,
     signer: Option<(PathBuf, String)>,
+    theme_sheet: Option<serde_json::Value>,
 }
 
 #[derive(Default)]
@@ -199,7 +200,11 @@ impl PrintRequest {
             Some(program_path),
         )
         .map_err(|e| anyhow::anyhow!("Failed to resolve schema for the browser store: {e}"))?;
-        let output = crate::utils::shell_programs::emit("typescript", &module, Some(resolved), None, program_path, &options, Default::default())?;
+        let mut shell_options = std::collections::BTreeMap::new();
+        if let Some(sheet) = &self.theme_sheet {
+            shell_options.insert(orbital_core::runtime::theme::THEME_SHEET_OPTION.to_string(), sheet.clone());
+        }
+        let output = crate::utils::shell_programs::emit("typescript", &module, Some(resolved), None, program_path, &options, shell_options)?;
         let section = self.section.as_deref().map(Section::parse).transpose().map_err(|e| anyhow::anyhow!(e))?.unwrap_or(Section::All);
         let only = self.only.as_deref().map(Only::parse_list).transpose().map_err(|e| anyhow::anyhow!(e))?;
         let files = generated::select(&output.files, &section, only.as_deref());
@@ -1813,7 +1818,7 @@ impl ProgramHost {
             "target",
             &[
                 "target", "path", "section", "format", "only", "map", "output", "inspectSource", "documentVersion",
-                "unit", "out", "signKey", "keyId",
+                "unit", "out", "signKey", "keyId", "themeSheet",
             ],
         )?;
         let target: PrintTarget = options
@@ -1840,6 +1845,14 @@ impl ProgramHost {
             unit: options.text("unit")?,
             out: options.path("out")?,
             signer: sign_key.zip(key_id),
+            theme_sheet: match options.map.get("themeSheet") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(sheet) => {
+                    orbital_core::json_value::from_json_value::<orbital_core::runtime::theme::ThemeSheet>(sheet)
+                        .map_err(|e| failure(format!("program/print: `themeSheet` is not a theme sheet: {e}")))?;
+                    Some(sheet.clone())
+                }
+            },
         };
         let mut printed = Printed::default();
         match inspect_source {
@@ -4597,6 +4610,17 @@ orbital O {
 
     fn print_with(options: serde_json::Value) -> Result<Value, SubstrateFailure> {
         ProgramHost.run("program/print", &[Value::Null, from_json(options).unwrap()])
+    }
+
+    #[test]
+    fn g_std_690_print_takes_a_themes_sheet_and_refuses_one_that_is_not_a_sheet() {
+        let message = |sheet: serde_json::Value| {
+            print_with(serde_json::json!({ "target": "ts", "path": "/nowhere/a.lolo", "themeSheet": sheet })).unwrap_err().message
+        };
+        let malformed = message(serde_json::json!({ "css": 1 }));
+        assert!(malformed.contains("`themeSheet` is not a theme sheet"), "{malformed}");
+        let well_formed = message(serde_json::json!({ "css": "", "files": [], "blocks": [], "themes": [], "definitions": [] }));
+        assert!(!well_formed.contains("themeSheet") && !well_formed.contains("unknown option"), "control: a sheet is an accepted option: {well_formed}");
     }
 
     #[test]
