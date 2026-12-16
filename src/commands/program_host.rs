@@ -1040,8 +1040,9 @@ fn copy_web_client(built: Option<&Path>, output: &Path, shell_origin: Option<&st
     Ok(target)
 }
 
-/// The `loading-state` (`untilReady`) a trait's INIT renders, as the trait `{ orbital trait, initial state }` that declares it.
-fn declared_loader_trait(schema: &serde_json::Value) -> Option<(String, String)> {
+/// The `loading-state` (`untilReady`) a trait's INIT renders, as the trait `{ trait, initial state }` that declares it. Reads the
+/// program as it is held: only an INIT transition's effects are written out to look inside them (G-ORBITAL-CORE-376).
+fn declared_loader_trait(schema: &orbital_core::OrbitalSchema) -> Option<(String, String)> {
     fn is_loader(v: &serde_json::Value) -> bool {
         match v {
             serde_json::Value::Object(o) => {
@@ -1052,11 +1053,15 @@ fn declared_loader_trait(schema: &serde_json::Value) -> Option<(String, String)>
             _ => false,
         }
     }
-    schema.get("orbitals")?.as_array()?.iter().flat_map(|o| o.get("traits").and_then(serde_json::Value::as_array).into_iter().flatten()).find_map(|t| {
-        let machine = t.get("stateMachine")?;
-        let declares = machine.get("transitions")?.as_array()?.iter().any(|tr| tr.get("event").and_then(serde_json::Value::as_str) == Some("INIT") && tr.get("effects").is_some_and(is_loader));
-        let initial = machine.get("states")?.as_array()?.iter().find(|s| s.get("isInitial") == Some(&serde_json::Value::Bool(true)))?;
-        declares.then(|| Some((t.get("name")?.as_str()?.to_string(), initial.get("name")?.as_str()?.to_string()))).flatten()
+    schema.orbitals.iter().flat_map(|o| o.traits.iter()).find_map(|t| {
+        let orbital_core::schema::TraitReference::Inline(def) = t else { return None };
+        let machine = &def.state_machine;
+        let declares = machine
+            .transitions
+            .iter()
+            .any(|tr| tr.event == "INIT" && tr.effects.as_ref().is_some_and(|effects| serde_json::to_value(effects).is_ok_and(|v| is_loader(&v))));
+        let initial = machine.states.iter().find(|s| s.is_initial == Some(true))?;
+        declares.then(|| (def.name.clone(), initial.name.clone()))
     })
 }
 
@@ -1066,20 +1071,13 @@ fn declared_loader_trait(schema: &serde_json::Value) -> Option<(String, String)>
 fn write_declared_boot_loader(path: &Path, source: &Path, output: &Path, web_client: Option<&Path>) -> Result<(), SubstrateFailure> {
     let op = "program/eval";
     let schema = resolve_with_step_config_at(path, source, &[]).map_err(|e| failure(format!("{op}: the declared boot loader: {e}")))?;
-    let json = serde_json::to_value(&schema).map_err(|e| failure(format!("{op}: the declared boot loader: {e}")))?;
-    if let Some(name) = json.get("site").and_then(|s| s.get("name")).and_then(serde_json::Value::as_str) {
+    if let Some(name) = schema.site.as_ref().and_then(|s| s.name.as_deref()) {
         let public = output.join("packages/client/public");
         std::fs::create_dir_all(&public).map_err(|e| failure(format!("{op}: the declared title: {e}")))?;
         std::fs::write(public.join("boot-title.txt"), name).map_err(|e| failure(format!("{op}: the declared title: {e}")))?;
     }
-    let Some((trait_name, initial)) = declared_loader_trait(&json) else { return Ok(()) };
-    let locale = json
-        .get("locales")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|l| l.first())
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    let locale = locale.as_deref();
+    let Some((trait_name, initial)) = declared_loader_trait(&schema) else { return Ok(()) };
+    let locale = schema.locales.as_ref().and_then(|l| l.first()).map(String::as_str);
     let target = crate::utils::desktop::target().map_err(|e| failure(format!("{op}: the declared boot loader: {e}")))?;
     let slots = orbital_core::client::render_probe::played_render_facts(
         &schema,
@@ -4091,10 +4089,10 @@ orbital O {
 
     #[test]
     fn the_declared_loader_is_the_trait_whose_init_renders_a_loading_state_until_ready() {
-        let program = |until_ready: bool| serde_json::json!({ "orbitals": [{ "traits": [
+        let program = |until_ready: bool| -> orbital_core::OrbitalSchema { orbital_core::schema::parse_schema(&serde_json::json!({ "name": "P", "orbitals": [{ "name": "Main", "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] }, "traits": [
             { "name": "Other", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } },
             { "name": "Loader", "stateMachine": { "states": [{ "name": "a" }, { "name": "shown", "isInitial": true }], "transitions": [
-                { "from": "shown", "to": "shown", "event": "INIT", "effects": [["when", true, ["render-ui", "center", { "type": "loading-state", "untilReady": until_ready }]]] }] } }] }] });
+                { "from": "shown", "to": "shown", "event": "INIT", "effects": [["when", true, ["render-ui", "center", { "type": "loading-state", "untilReady": until_ready }]]] }] } }] }] }).to_string()).expect("parses") };
         assert_eq!(declared_loader_trait(&program(true)), Some(("Loader".to_string(), "shown".to_string())));
         assert_eq!(declared_loader_trait(&program(false)), None, "control: a loading-state that is not untilReady is not a boot loader");
     }

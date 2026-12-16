@@ -12,8 +12,10 @@ orbital ShoppingCart {
   entity Cart [persistent: carts] {
     id : string!
     total : number = 0
-    @create none "Anyone may create rows in this program."
-    @read none "Anyone may read rows in this program."
+    @create (or (= @user.program true) (= @user.roster false) (!= @user.role "anonymous"))
+    @read (or (= @user.roster false) (!= @user.role "anonymous"))
+    @update (or (= @user.program true) (= @user.roster false) (!= @user.role "anonymous"))
+    @delete (or (= @user.program true) (= @user.roster false) (!= @user.role "anonymous"))
   }
 
   trait CartView -> @rebindable Cart {
@@ -39,8 +41,10 @@ orbital OrderProcessing {
   entity Order [persistent: orders] {
     id : string!
     total : number = 0
-    @create none "Anyone may create rows in this program."
-    @read none "Anyone may read rows in this program."
+    @create (or (= @user.program true) (= @user.roster false) (!= @user.role "anonymous"))
+    @read (or (= @user.roster false) (!= @user.role "anonymous"))
+    @update (or (= @user.program true) (= @user.roster false) (!= @user.role "anonymous"))
+    @delete (or (= @user.program true) (= @user.roster false) (!= @user.role "anonymous"))
   }
 
   trait CartView = ShoppingCart.traits.CartView -> Order {

@@ -57,7 +57,7 @@ const WELL_FORMED_PERSIST: &str = r#"{
         "name": "Note",
         "collection": "notes",
         "persistence": "persistent",
-        "access_waivers": { "read": "Anyone may read notes in this program.", "create": "Anyone may create notes in this program." },
+        "read_policy": ["or", ["=", "@user.roster", false], ["!=", "@user.role", "anonymous"]], "create_policy": ["or", ["=", "@user.program", true], ["=", "@user.roster", false], ["!=", "@user.role", "anonymous"]], "update_policy": ["or", ["=", "@user.program", true], ["=", "@user.roster", false], ["!=", "@user.role", "anonymous"]], "delete_policy": ["or", ["=", "@user.program", true], ["=", "@user.roster", false], ["!=", "@user.role", "anonymous"]],
         "fields": [
           { "name": "id", "required": true, "type": "string" },
           { "name": "body", "type": "string" },
