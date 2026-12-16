@@ -54,7 +54,7 @@ mod recorded_schedule {
     use orbital_core::{OrbitalSchema, RuntimeEnvironment, Value};
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     use orbital_core_runtime::kernel::schedule::{RecordedEntry, Schedule};
-    use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, ViewerDispatch};
+    use orbital_core_runtime::kernel::viewer_dispatch::{event_start, DispatchStart, ViewerDispatch};
     use orbital_core_runtime::kernel::RuntimeKernel;
     use orbital_core_runtime::os_host::completion::KernelCompletionSink;
     use orbital_core_runtime::os_host::OsHandles;
@@ -82,7 +82,7 @@ mod recorded_schedule {
         let (kernel, session) = (Arc::clone(kernel), session.to_string());
         std::thread::spawn(move || {
             let turn = kernel.host_turn(Some(session.as_str()));
-            let start: DispatchStart = Box::new(|turn| turn.start_dispatch("Ticker", None, "STOP", Value::Null, None, None));
+            let start: DispatchStart = event_start("Ticker".into(), None, "STOP".into(), Value::Null, None, None, None);
             let result = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(session.clone()), None, start).naming("Ticker", "STOP")) {
                 Ok(reply) => reply.wait().map_err(|e| e.to_string()),
                 Err(_) => Err("answered back to run in place".to_string()),
