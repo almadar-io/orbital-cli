@@ -279,6 +279,18 @@ pub(crate) fn formatted_text(content: &str, label: &str) -> anyhow::Result<Strin
 /// What `program/read { stamp }` answers for the `.orb` at `path`: ids and ledger minted by the one `stamp_identity`
 /// authority (`prior` anchors id reuse; `imports_dir` resolves cross-file id edges), keys sorted.
 fn stamped_json(path: &Path, prior_path: Option<&Path>, imports_dir: Option<&Path>) -> anyhow::Result<String> {
+    stamped_text(&stamped_schema(path, prior_path, imports_dir)?)
+}
+
+/// The stamped program as `orb stamp` prints it: canonical, pretty, every shared part written where it is held.
+fn stamped_text(schema: &orbital_core::OrbitalSchema) -> anyhow::Result<String> {
+    let value = serde_json::to_value(schema).map_err(|e| anyhow::anyhow!("Failed to serialize stamped schema: {}", e))?;
+    Ok(serde_json::to_string_pretty(&orbital_core::util::canonical_json(&value))?)
+}
+
+/// The program at `path` with its ids and ledger stamped, held as read (G-ORBITAL-CORE-376: written out only where a
+/// reader asks for the text).
+fn stamped_schema(path: &Path, prior_path: Option<&Path>, imports_dir: Option<&Path>) -> anyhow::Result<orbital_core::OrbitalSchema> {
     use orbital_compiler::loader::{ExternalOrbitalLoader, LoaderConfig};
     let load = |path: &Path, what: &str| -> anyhow::Result<orbital_core::OrbitalSchema> {
         let content = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("Failed to read {what}{}: {e}", path.display()))?;
@@ -294,8 +306,7 @@ fn stamped_json(path: &Path, prior_path: Option<&Path>, imports_dir: Option<&Pat
         orbital_compiler::resolve_cross_file_id_edges(&mut schema, &mut loader)
             .map_err(|e| anyhow::anyhow!("Failed to resolve cross-file id edges: {}", e))?;
     }
-    let value = serde_json::to_value(&schema).map_err(|e| anyhow::anyhow!("Failed to serialize stamped schema: {}", e))?;
-    Ok(serde_json::to_string_pretty(&orbital_core::util::canonical_json(&value))?)
+    Ok(schema)
 }
 
 /// The behavior packages installed for `dir` (its own, then the user store).
@@ -945,12 +956,15 @@ fn stamp_and_validate(
     let prior_path = prior
         .map(|p| scratch.write("prior.orb", &p.to_string()))
         .transpose()?;
-    let stamped_text =
-        match stamped_json(&input, prior_path.as_deref(), None) {
-            Ok(json) => json,
-            Err(e) => return Ok(refused(issue("PROGRAM_STAMP_FAILED", e.to_string()))),
-        };
-    let stamped = scratch.write(&format!("{name}.stamped.orb"), &stamped_text)?;
+    let stamped_both = stamped_schema(&input, prior_path.as_deref(), None).and_then(|schema| {
+        let document = orbital_core::json_value::program_document(&schema).map_err(|e| anyhow::anyhow!("Failed to write stamped schema: {e}"))?;
+        Ok((stamped_text(&schema)?, document))
+    });
+    let (stamped_text, stamped_document) = match stamped_both {
+        Ok(both) => both,
+        Err(e) => return Ok(refused(issue("PROGRAM_STAMP_FAILED", e.to_string()))),
+    };
+    let stamped = scratch.write(&format!("{name}.stamped.orb"), &stamped_document)?;
     let report =
         crate::utils::validation::validation_report(&stamped, None, None, true, &[])
             .map_err(|e| failure(format!("{op}: {e}")))?;
@@ -1777,14 +1791,17 @@ impl ProgramHost {
         let prior = inspection.prior.as_deref().map(PathBuf::from);
         let imports = inspection.imports.as_deref().map(PathBuf::from);
         let output = inspection.output.as_deref().map(PathBuf::from);
-        let text = stamped_json(&path, prior.as_deref(), imports.as_deref())
-            .map_err(|e| failure(format!("program/read: {e}")))?;
+        let schema = stamped_schema(&path, prior.as_deref(), imports.as_deref()).map_err(|e| failure(format!("program/read: {e}")))?;
+        let text = stamped_text(&schema).map_err(|e| failure(format!("program/read: {e}")))?;
         if let Some(out) = &output {
             std::fs::write(out, &text)
                 .map_err(|e| failure(format!("program/read: Failed to write {}: {e}", out.display())))?;
         }
-        let program: serde_json::Value = orbital_core::json_value::from_json_str(&text).map_err(|e| failure(e.to_string()))?;
-        from_json(serde_json::json!({ "program": program, "text": text }))
+        let program = orbital_core::value_serialize::to_canonical_value(&schema).map_err(|e| failure(format!("program/read: {e}")))?;
+        let mut answer = orbital_core::ValueMap::default();
+        answer.insert("program".into(), program);
+        answer.insert("text".into(), Value::string(text));
+        Ok(Value::object(answer))
     }
 
     /// `program/read { references: true, path }`: `{ program, files, references }`, the program at the absolute `path` as
@@ -4059,6 +4076,46 @@ orbital O {
         assert!(refusal(serde_json::json!({ "target": "manifest", "path": "/x/n.lolo", "signKey": "/k" })).contains("go together"));
         assert!(refusal(serde_json::json!({ "target": "orb", "path": "/x/n.lolo", "documentVersion": 2 })).contains("needs `inspectSource`"));
         assert!(refusal(serde_json::json!({ "target": "orb", "path": "/nowhere/missing.lolo" })).contains("Failed to read"));
+    }
+
+    /// G-ORBITAL-CORE-376: validate reads the stamped program as the `$def` document (a part held in several places
+    /// written once), and its verdict is the one the written-out text gets.
+    #[test]
+    fn validate_reads_the_stamped_program_as_its_shared_document() {
+        let repeated = NOTE.replace(
+            "(render-ui main { type: \"typography\", content: @entity.text })",
+            "(render-ui main { type: \"typography\", content: @entity.text })\n        (render-ui main { type: \"typography\", content: @entity.text })",
+        );
+        let program = orb_value(&repeated, "note.lolo").expect("lowers");
+        let document = orbital_core::json_value::program_document(&crate::utils::parse_schema_auto(&repeated, "note.lolo").unwrap()).unwrap();
+        assert!(document.contains("\"$def\""), "the fixture repeats a part");
+        let answer = json(&ProgramHost.run("program/validate", &[from_json(program).unwrap()]).expect("validates"));
+        assert_eq!(answer["valid"], serde_json::Value::Bool(true), "{answer}");
+        assert_eq!(answer["errors"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn control_validate_finds_the_same_in_the_document_as_in_the_written_out_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut found = 0;
+        let clean = crate::utils::parse_schema_auto(NOTE, "note.lolo").expect("lowers");
+        let mut broken = clean.clone();
+        if let orbital_core::schema::TraitReference::Inline(def) = &mut broken.orbitals[0].traits[0] {
+            std::sync::Arc::make_mut(def).state_machine.transitions[0].to = "nowhere".to_string();
+        }
+        for (n, schema) in [clean, broken].iter().enumerate() {
+            let text_path = dir.path().join(format!("text{n}.orb"));
+            std::fs::write(&text_path, stamped_text(schema).unwrap()).unwrap();
+            let doc_path = dir.path().join(format!("doc{n}.orb"));
+            std::fs::write(&doc_path, orbital_core::json_value::program_document(schema).unwrap()).unwrap();
+            let report = |path: &Path| serde_json::to_value(crate::utils::validation::validation_report(path, None, None, true, &[]).unwrap()).unwrap();
+            let (text, doc) = (report(&text_path), report(&doc_path));
+            assert_eq!(doc["errors"], text["errors"], "program {n}");
+            assert_eq!(doc["warnings"], text["warnings"], "program {n}");
+            assert_eq!(doc["valid"], text["valid"], "program {n}");
+            found += doc["errors"].as_array().map_or(0, Vec::len) + doc["warnings"].as_array().map_or(0, Vec::len);
+        }
+        assert!(found > 0, "the second program has a finding to compare");
     }
 
     #[test]
