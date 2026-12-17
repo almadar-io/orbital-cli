@@ -350,6 +350,7 @@ fn settings_key(options: &orbital_compiler::CompilerOptions) -> String {
         ("packages", format!("{:?}", options.inline.loader_config.packages).into_bytes()),
         ("scopes", format!("{:?}", options.inline.loader_config.scoped_paths).into_bytes()),
         ("nominalize", vec![u8::from(options.nominalize)]),
+        ("split_pages", vec![u8::from(options.split_pages)]),
     ] {
         hasher.update(label.as_bytes());
         hasher.update((bytes.len() as u64).to_le_bytes());
@@ -676,6 +677,7 @@ fn held_entry(path: &Path) -> Option<std::sync::Arc<ResolvedEntry>> {
 /// references the resolution resolves) and the key its resolution is held under.
 fn resolve_options(path: &Path, references: bool) -> (orbital_compiler::CompilerOptions, ResolvedKey) {
     let mut options = orbital_compiler::CompilerOptions::from_env();
+    options.split_pages = std::env::var_os("ORB_SPLIT_PAGES").is_some();
     if references {
         let session = orbital_compiler::phases::inline::InlineSession::default();
         session.collect_references();
