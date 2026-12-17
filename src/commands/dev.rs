@@ -803,10 +803,7 @@ fn feed(hasher: &mut sha2::Sha256, label: &str, bytes: &[u8]) {
 
 /// What a cached resolution depends on besides its sources: this binary and the installed language data.
 fn feed_toolchain(hasher: &mut sha2::Sha256) -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
-    let meta = std::fs::metadata(&exe)?;
-    let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    feed(hasher, "exe", format!("{}:{modified}", meta.len()).as_bytes());
+    feed(hasher, "compiler-code", orbital_compiler::COMPILER_CODE_HASH.as_bytes());
     let data = orbital_core::language_data::language_data().map_err(|e| anyhow::anyhow!("{}: {e}", e.code()))?;
     for (label, text) in [
         ("patterns", &data.patterns),
