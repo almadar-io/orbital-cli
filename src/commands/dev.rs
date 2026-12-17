@@ -803,7 +803,12 @@ fn feed(hasher: &mut sha2::Sha256, label: &str, bytes: &[u8]) {
 
 /// What a cached resolution depends on besides its sources: this binary and the installed language data.
 fn feed_toolchain(hasher: &mut sha2::Sha256) -> anyhow::Result<()> {
-    feed(hasher, "compiler-code", orbital_compiler::COMPILER_CODE_HASH.as_bytes());
+    feed_toolchain_with(hasher, orbital_compiler::COMPILER_CODE_HASH)
+}
+
+/// [`feed_toolchain`] for a given compiler code hash, so a test can compare a same-code hit with a new-code miss.
+fn feed_toolchain_with(hasher: &mut sha2::Sha256, code_hash: &str) -> anyhow::Result<()> {
+    feed(hasher, "compiler-code", code_hash.as_bytes());
     let data = orbital_core::language_data::language_data().map_err(|e| anyhow::anyhow!("{}: {e}", e.code()))?;
     for (label, text) in [
         ("patterns", &data.patterns),
@@ -1796,5 +1801,22 @@ mod tests {
         assert_eq!(entries(tmp.path()).len(), 16);
         drop(done);
         assert!(entries(tmp.path()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod toolchain_key_tests {
+    use super::*;
+    use sha2::Digest;
+
+    #[test]
+    fn the_toolchain_key_is_the_same_for_the_same_compiler_code_and_changes_for_new_code() {
+        let digest = |code: &str| {
+            let mut hasher = sha2::Sha256::new();
+            feed_toolchain_with(&mut hasher, code).expect("the language data is installed");
+            hasher.finalize()
+        };
+        assert_eq!(digest("aaa"), digest("aaa"), "a rebuild with unchanged compiler code keeps the cache");
+        assert_ne!(digest("aaa"), digest("bbb"), "new compiler code misses the old entries");
     }
 }
