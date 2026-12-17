@@ -3409,9 +3409,27 @@ orbital O {
         std::env::set_var("ORB_SPLIT_PAGES", "1");
         let split = json(&resolved_behavior_program(&site, "pkg/site").expect("resolves"));
         std::env::remove_var("ORB_SPLIT_PAGES");
+        if let Ok(out) = std::env::var("P086_SPLIT_OUT") {
+            std::fs::write(out, serde_json::to_string(&split).expect("split json")).expect("write split program");
+        }
         assert!(split["lazyPages"].as_array().is_some_and(|pages| !pages.is_empty()), "a second page is a lazy part: {split}");
         let control = json(&resolved_behavior_program(&site, "pkg/site").expect("resolves"));
         assert!(control.get("lazyPages").is_none(), "control: without the environment nothing is split: {control}");
+    }
+
+    #[test]
+    #[ignore]
+    fn p_086_split_rasm_program() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().expect("root");
+        let path = root.join("packages/almadar-behaviors/behaviors/lolo/app/organisms/std-accounting-rasm.lolo");
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let old = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(&root).expect("cd root");
+        std::env::set_var("ORB_SPLIT_PAGES", "1");
+        let program = resolved_behavior_program(&path, "almadar-behaviors/std-accounting-rasm").expect("resolves");
+        std::env::remove_var("ORB_SPLIT_PAGES");
+        std::env::set_current_dir(old).expect("back");
+        std::fs::write(std::env::var("P086_SPLIT_OUT").expect("P086_SPLIT_OUT"), serde_json::to_string(&program).expect("json")).expect("write split program");
     }
 
     const TWO_PAGE_SITE: &str = r#"{ "name": "site", "version": "1.0.0", "orbitals": [
