@@ -3401,6 +3401,32 @@ orbital O {
         assert!(missing.to_string().contains("lazy/Nowhere.orb"), "{missing}");
     }
 
+    #[test]
+    fn split_pages_from_the_environment_splits_a_resolved_behaviors_second_page() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let site = dir.path().join("site.orb");
+        std::fs::write(&site, TWO_PAGE_SITE).expect("write site");
+        std::env::set_var("ORB_SPLIT_PAGES", "1");
+        let split = json(&resolved_behavior_program(&site, "pkg/site").expect("resolves"));
+        std::env::remove_var("ORB_SPLIT_PAGES");
+        assert!(split["lazyPages"].as_array().is_some_and(|pages| !pages.is_empty()), "a second page is a lazy part: {split}");
+        let control = json(&resolved_behavior_program(&site, "pkg/site").expect("resolves"));
+        assert!(control.get("lazyPages").is_none(), "control: without the environment nothing is split: {control}");
+    }
+
+    const TWO_PAGE_SITE: &str = r#"{ "name": "site", "version": "1.0.0", "orbitals": [
+      { "name": "Home",
+        "entity": { "name": "HomeState", "persistence": "runtime", "fields": [ { "name": "id", "type": "string", "required": true } ] },
+        "traits": [ { "name": "HomeView", "linkedEntity": "HomeState", "stateMachine": { "states": [ { "name": "idle", "isInitial": true } ], "events": [],
+          "transitions": [ { "from": "idle", "to": "idle", "event": "INIT", "effects": [ ["render-ui", "main", { "type": "typography", "content": "Home" }] ] } ] } } ],
+        "pages": [ { "name": "HomePage", "path": "/", "traits": [ { "ref": "HomeView" } ] } ] },
+      { "name": "About",
+        "entity": { "name": "AboutState", "persistence": "runtime", "fields": [ { "name": "id", "type": "string", "required": true } ] },
+        "traits": [ { "name": "AboutView", "linkedEntity": "AboutState", "stateMachine": { "states": [ { "name": "idle", "isInitial": true } ], "events": [],
+          "transitions": [ { "from": "idle", "to": "idle", "event": "INIT", "effects": [ ["render-ui", "main", { "type": "typography", "content": "About" }] ] } ] } } ],
+        "pages": [ { "name": "AboutPage", "path": "/about", "traits": [ { "ref": "AboutView" } ] } ] }
+    ] }"#;
+
     const AWAITING: &str = r#"{ "name": "awaiting", "version": "1.0.0", "orbitals": [ { "name": "Shelf",
       "entity": { "name": "Item", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [ { "name": "id", "type": "string", "required": true } ] },
       "traits": [ { "name": "Browse", "linkedEntity": "Item",
