@@ -3421,12 +3421,17 @@ orbital O {
     #[ignore]
     fn p_086_split_rasm_program() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().expect("root");
-        let path = root.join("packages/almadar-behaviors/behaviors/lolo/app/organisms/std-accounting-rasm.lolo");
+        let source = std::env::var("P086_SOURCE").unwrap_or_else(|_| "app/organisms/std-accounting-rasm.lolo".to_string());
+        let path = root.join("packages/almadar-behaviors/behaviors/lolo").join(&source);
+        let slug = format!("almadar-behaviors/{}", path.file_stem().and_then(|s| s.to_str()).expect("stem"));
         orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
         let old = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(&root).expect("cd root");
-        std::env::set_var("ORB_SPLIT_PAGES", "1");
-        let program = resolved_behavior_program(&path, "almadar-behaviors/std-accounting-rasm").expect("resolves");
+        let split = std::env::var("P086_WHOLE").is_err();
+        if split {
+            std::env::set_var("ORB_SPLIT_PAGES", "1");
+        }
+        let program = resolved_behavior_program(&path, &slug).expect("resolves");
         std::env::remove_var("ORB_SPLIT_PAGES");
         std::env::set_current_dir(old).expect("back");
         std::fs::write(std::env::var("P086_SPLIT_OUT").expect("P086_SPLIT_OUT"), serde_json::to_string(&program).expect("json")).expect("write split program");
