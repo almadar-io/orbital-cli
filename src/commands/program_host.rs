@@ -488,16 +488,11 @@ fn guest_checked_grants(schema: &orbital_core::OrbitalSchema) -> orbital_core::r
 }
 
 /// A release the opener would open (G-CROSS-1096) and the `env` names the open passes it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct GuestPath {
     pub path: String,
     pub env: Vec<String>,
-}
-
-impl From<String> for GuestPath {
-    fn from(path: String) -> Self {
-        Self { path, env: Vec::new() }
-    }
 }
 
 /// The hosts-style `guests` fact (G-CROSS-709): every guest the program names with `(behavior/ref "<spec>")`, the env, net, fs and exec
@@ -1826,7 +1821,11 @@ impl ProgramHost {
         let hosts = answered(inspection.hosts, "hosts")?;
         let guests = answered(inspection.guests, "guests")?;
         let client_dropped = answered(inspection.client_dropped, "clientDropped")?;
-        let guest_paths: Vec<GuestPath> = inspection.guest_paths.clone().unwrap_or_default().into_iter().map(GuestPath::from).collect();
+        let guest_paths: Vec<GuestPath> = match &inspection.guest_paths {
+            Some(items) => orbital_core::value_deserialize::from_value(items)
+                .map_err(|e| failure(format!("program/read: `guestPaths` is a list of {{ path, env }}: {e}")))?,
+            None => Vec::new(),
+        };
         if !guest_paths.is_empty() && !text_off {
             return Err(failure("program/read: `guestPaths` answers with `text: false` and no `output`".to_string()));
         }
@@ -3207,7 +3206,7 @@ orbital O {
         let opener = dir.path().join("opener.lolo");
         std::fs::write(&opener, "app opener [\n  version: \"1.0.0\",\n  env: [\"SHARED_NAME\"]\n]\n\norbital Desk {\n  entity Row [runtime] {\n    id : string!\n  }\n  trait Open -> Row {\n    initial: idle\n    state idle {\n      INIT -> idle\n    }\n  }\n  page \"/\" as Home -> Open\n}\n").unwrap();
         let read = |options: serde_json::Value| ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(options).unwrap()]);
-        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [lacking.clone(), covered.clone()] })).expect("resolves"));
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [{ "path": lacking.clone(), "env": [] }, { "path": covered.clone(), "env": [] }] })).expect("resolves"));
         let guests = answer["guests"].as_array().expect("guests");
         assert_eq!(guests.len(), 2, "one row per path, and no behavior/ref rows without guests: {answer}");
         assert_eq!(guests[0]["spec"], serde_json::json!(lacking), "{answer}");
@@ -3217,7 +3216,7 @@ orbital O {
         let plain = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string() })).expect("resolves"));
         assert!(plain.get("guests").is_none(), "control: no option, no guests: {plain}");
         assert_eq!(guests[0]["found"], serde_json::json!(true), "{answer}");
-        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [spawning.clone()] })).expect("resolves"));
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [{ "path": spawning.clone(), "env": [] }] })).expect("resolves"));
         assert_eq!(answer["guests"][0]["missing"], serde_json::json!([]), "{answer}");
         let opened = |env: &[&str]| {
             let paths = [GuestPath { path: lacking.clone(), env: env.iter().map(|n| n.to_string()).collect() }];
@@ -3227,17 +3226,17 @@ orbital O {
         let refused = opened(&["DROPPED_NAME"]);
         assert_eq!(refused["guests"][0]["missing"], serde_json::json!(["env \"DROPPED_NAME\""]), "{refused}");
         let absent = dir.path().join("absent.orb").display().to_string();
-        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [absent.clone()] })).expect("an absent release is answered"));
+        let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [{ "path": absent.clone(), "env": [] }] })).expect("an absent release is answered"));
         assert_eq!(answer["guests"][0]["found"], serde_json::json!(false), "{answer}");
         assert_eq!(answer["guests"][0]["missing"], serde_json::json!([]), "{answer}");
         let broken = dir.path().join("broken.orb");
         std::fs::write(&broken, "{ not a program").unwrap();
         let broken = broken.display().to_string();
-        let unread = read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [broken.clone()] })).unwrap_err();
+        let unread = read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [{ "path": broken.clone(), "env": [] }] })).unwrap_err();
         assert!(unread.message.contains(&broken), "a release that is there but does not read fails the call, naming it: {}", unread.message);
-        let relative = read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": ["apps/x/current/app.orb"] })).unwrap_err();
+        let relative = read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [{ "path": "apps/x/current/app.orb", "env": [] }] })).unwrap_err();
         assert!(relative.message.contains("not an absolute path"), "{}", relative.message);
-        let with_text = read(serde_json::json!({ "resolve": true, "path": opener.display().to_string(), "guestPaths": [covered] })).unwrap_err();
+        let with_text = read(serde_json::json!({ "resolve": true, "path": opener.display().to_string(), "guestPaths": [{ "path": covered, "env": [] }] })).unwrap_err();
         assert!(with_text.message.contains("`guestPaths` answers with `text: false`"), "{}", with_text.message);
     }
 
