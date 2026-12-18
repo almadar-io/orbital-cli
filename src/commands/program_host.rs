@@ -394,7 +394,7 @@ pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Va
 /// (EXEC-LOAD-3) of the root program and of each lazy one, every finding a validation error (`code`, `path`, `message`,
 /// `entity?`, `field?`); nothing is registered. With `origin`: the root program's client origin table (`{ entries: [{ trait,
 /// event, origin }] }`, the table the kernel's client gate reads, G-CROSS-959), from the same registered kernel.
-pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, origin: bool, load_check: bool, hosts: bool, guests: bool, client_dropped: bool, guest_paths: &[String]) -> anyhow::Result<Value> {
+pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, origin: bool, load_check: bool, hosts: bool, guests: bool, client_dropped: bool, guest_paths: &[GuestPath]) -> anyhow::Result<Value> {
     use orbital_compiler::phases::lazy::resolved_value as canonical;
     use orbital_core::value_serialize::to_value;
     let (entry, lazy) = super::dev::resolved_with_lazy(path)?;
@@ -487,19 +487,33 @@ fn guest_checked_grants(schema: &orbital_core::OrbitalSchema) -> orbital_core::r
     orbital_core::runtime::os_grants::OsGrants { fs: all.fs, exec: all.exec, net: all.net, env: all.env, ..Default::default() }
 }
 
+/// A release the opener would open (G-CROSS-1096) and the `env` names the open passes it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GuestPath {
+    pub path: String,
+    pub env: Vec<String>,
+}
+
+impl From<String> for GuestPath {
+    fn from(path: String) -> Self {
+        Self { path, env: Vec::new() }
+    }
+}
+
 /// The hosts-style `guests` fact (G-CROSS-709): every guest the program names with `(behavior/ref "<spec>")`, the env, net, fs and exec
 /// its program declares, and what of those (env, net, fs and exec) the opener's own grants do not cover (the kernel's `covers` check). Each of
 /// `paths` (a release the opener would open, G-CROSS-1096) is answered after them by the same check, its path as `spec`;
 /// `found` is false, with nothing declared or missing, when no file is at the path.
-fn guests_fact(path: &Path, opener: &orbital_core::OrbitalSchema, program: &Value, named: bool, paths: &[String]) -> anyhow::Result<Value> {
+fn guests_fact(path: &Path, opener: &orbital_core::OrbitalSchema, program: &Value, named: bool, paths: &[GuestPath]) -> anyhow::Result<Value> {
     use orbital_core::value_serialize::to_value;
     let mut specs = Vec::new();
     if named {
         guest_specs(program, &mut specs);
     }
     let held = guest_checked_grants(opener);
-    let row = |spec: String, found: bool, guest: orbital_core::runtime::os_grants::OsGrants| -> anyhow::Result<Value> {
-        let missing = orbital_core::runtime::os_grants::covers(&held, &guest).err().unwrap_or_default();
+    let opened = opener.program_os_grants();
+    let row = |spec: String, found: bool, guest: orbital_core::runtime::os_grants::OsGrants, refusals: Option<Vec<String>>| -> anyhow::Result<Value> {
+        let missing = refusals.unwrap_or_else(|| orbital_core::runtime::os_grants::covers(&held, &guest).err().unwrap_or_default());
         Ok(Value::object(orbital_core::ValueMap::from_iter([
             ("spec".into(), Value::String(spec.into())),
             ("found".into(), Value::Bool(found)),
@@ -520,18 +534,20 @@ fn guests_fact(path: &Path, opener: &orbital_core::OrbitalSchema, program: &Valu
                 }
                 None => reflect::behavior_source_path(&spec)?,
             };
-            row(spec, true, guest_checked_grants(crate::commands::dev::resolved_file(&source)?.schema()))
+            row(spec, true, guest_checked_grants(crate::commands::dev::resolved_file(&source)?.schema()), None)
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    for guest in paths {
+    for GuestPath { path: guest, env } in paths {
+        let names: Vec<&str> = env.iter().map(String::as_str).collect();
+        let refused = orbital_core::runtime::os_grants::open_refusals(&opened, None, &names);
         let source = Path::new(guest);
         anyhow::ensure!(source.is_absolute(), "guestPaths names {guest}, which is not an absolute path");
         if !source.exists() {
-            rows.push(row(guest.clone(), false, Default::default())?);
+            rows.push(row(guest.clone(), false, Default::default(), Some(Vec::new()))?);
             continue;
         }
         let schema = crate::commands::dev::resolved_file(source).map_err(|e| anyhow::anyhow!("the guest {guest} does not read: {e}"))?;
-        rows.push(row(guest.clone(), true, guest_checked_grants(schema.schema()))?);
+        rows.push(row(guest.clone(), true, schema.schema().program_os_grants(), Some(refused))?);
     }
     Ok(Value::array(rows))
 }
@@ -1810,7 +1826,7 @@ impl ProgramHost {
         let hosts = answered(inspection.hosts, "hosts")?;
         let guests = answered(inspection.guests, "guests")?;
         let client_dropped = answered(inspection.client_dropped, "clientDropped")?;
-        let guest_paths = inspection.guest_paths.clone().unwrap_or_default();
+        let guest_paths: Vec<GuestPath> = inspection.guest_paths.clone().unwrap_or_default().into_iter().map(GuestPath::from).collect();
         if !guest_paths.is_empty() && !text_off {
             return Err(failure("program/read: `guestPaths` answers with `text: false` and no `output`".to_string()));
         }
@@ -3191,15 +3207,21 @@ orbital O {
         let guests = answer["guests"].as_array().expect("guests");
         assert_eq!(guests.len(), 2, "one row per path, and no behavior/ref rows without guests: {answer}");
         assert_eq!(guests[0]["spec"], serde_json::json!(lacking), "{answer}");
-        assert_eq!(guests[0]["missing"].as_array().map(Vec::len), Some(1), "{answer}");
-        assert!(guests[0]["missing"][0].as_str().unwrap().contains("DROPPED_NAME"), "{answer}");
-        assert_eq!(guests[1]["missing"], serde_json::json!([]), "control: the opener grants every name it declares: {answer}");
+        assert_eq!(guests[0]["missing"], serde_json::json!([]), "declared grants the open does not pass are not refused: {answer}");
+        assert_eq!(guests[0]["grants"]["env"], serde_json::json!(["DROPPED_NAME", "SHARED_NAME"]), "{answer}");
+        assert_eq!(guests[1]["missing"], serde_json::json!([]), "{answer}");
         let plain = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string() })).expect("resolves"));
         assert!(plain.get("guests").is_none(), "control: no option, no guests: {plain}");
         assert_eq!(guests[0]["found"], serde_json::json!(true), "{answer}");
         let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [spawning.clone()] })).expect("resolves"));
-        assert_eq!(answer["guests"][0]["missing"].as_array().map(Vec::len), Some(1), "{answer}");
-        assert!(answer["guests"][0]["missing"][0].as_str().unwrap().starts_with("exec "), "{answer}");
+        assert_eq!(answer["guests"][0]["missing"], serde_json::json!([]), "{answer}");
+        let opened = |env: &[&str]| {
+            let paths = [GuestPath { path: lacking.clone(), env: env.iter().map(|n| n.to_string()).collect() }];
+            json(&resolved_value_with(&opener, false, false, false, false, false, false, false, &paths).expect("resolves"))
+        };
+        assert_eq!(opened(&["SHARED_NAME"])["guests"][0]["missing"], serde_json::json!([]), "the opener holds the env name passed");
+        let refused = opened(&["DROPPED_NAME"]);
+        assert_eq!(refused["guests"][0]["missing"], serde_json::json!(["env \"DROPPED_NAME\""]), "{refused}");
         let absent = dir.path().join("absent.orb").display().to_string();
         let answer = json(&read(serde_json::json!({ "resolve": true, "text": false, "path": opener.display().to_string(), "guestPaths": [absent.clone()] })).expect("an absent release is answered"));
         assert_eq!(answer["guests"][0]["found"], serde_json::json!(false), "{answer}");
