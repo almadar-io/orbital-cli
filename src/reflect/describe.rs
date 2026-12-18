@@ -193,17 +193,17 @@ fn domain_events(td: &TraitDefinition) -> Vec<String> {
         .emits
         .iter()
         .flatten()
-        .map(|e| (&e.event, &e.tier))
-        .chain(td.listens.iter().flatten().map(|l| (&l.event, &l.tier)))
+        .map(|e| (e.event.as_str(), &e.tier))
+        .chain(td.listens.iter().flatten().map(|l| (l.event.as_str(), &l.tier)))
         .filter(|(_, tier)| tier.as_deref() == Some("domain"))
-        .map(|(event, _)| event.clone());
+        .map(|(event, _)| event.to_string());
     unique(tiered)
 }
 
 fn events_of(td: &TraitDefinition) -> EventsOut {
     EventsOut {
         emits: unique(td.emits.iter().flatten().map(|e| e.event.clone())),
-        listens: unique(td.listens.iter().flatten().map(|l| l.event.clone())),
+        listens: unique(td.listens.iter().flatten().map(|l| l.event.to_string())),
         transitions: unique(td.state_machine.transitions.iter().map(|t| t.event.clone())),
         domain: domain_events(td),
     }
@@ -344,7 +344,7 @@ fn uses_of(schema: &OrbitalSchema) -> Vec<String> {
         .orbitals
         .iter()
         .flat_map(|o| o.uses.iter().flatten())
-        .map(|u| u.from.clone())
+        .map(|u| u.from.to_string())
         .collect();
     set.into_iter().collect()
 }

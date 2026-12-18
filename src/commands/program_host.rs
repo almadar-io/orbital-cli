@@ -122,7 +122,7 @@ impl PrintRequest {
         let program_dir = Path::new(source_path).parent().unwrap_or(Path::new("."));
         let out_dir = out.parent().unwrap_or(Path::new("."));
         for locale in schema.locales.iter().flatten() {
-            let file = Path::new("locales").join(locale).join(format!("{}.json", schema.name));
+            let file = Path::new("locales").join(locale.as_str()).join(format!("{}.json", schema.name));
             let (from, to) = (program_dir.join(&file), out_dir.join(&file));
             if from.exists() && from.canonicalize().ok() != to.canonicalize().ok() {
                 std::fs::create_dir_all(to.parent().unwrap_or(out_dir))?;
@@ -1127,7 +1127,7 @@ fn declared_loader_trait(schema: &orbital_core::OrbitalSchema) -> Option<(String
             .iter()
             .any(|tr| tr.event == "INIT" && tr.effects.as_ref().is_some_and(|effects| serde_json::to_value(effects).is_ok_and(|v| is_loader(&v))));
         let initial = machine.states.iter().find(|s| s.is_initial == Some(true))?;
-        declares.then(|| (def.name.clone(), initial.name.clone()))
+        declares.then(|| (def.name.clone(), initial.name.to_string()))
     })
 }
 
@@ -1143,7 +1143,7 @@ fn write_declared_boot_loader(path: &Path, source: &Path, output: &Path, web_cli
         std::fs::write(public.join("boot-title.txt"), name).map_err(|e| failure(format!("{op}: the declared title: {e}")))?;
     }
     let Some((trait_name, initial)) = declared_loader_trait(&schema) else { return Ok(()) };
-    let locale = schema.locales.as_ref().and_then(|l| l.first()).map(String::as_str);
+    let locale = schema.locales.as_ref().and_then(|l| l.first()).map(orbital_core::schema::NonEmptyText::as_str);
     let target = crate::utils::desktop::target().map_err(|e| failure(format!("{op}: the declared boot loader: {e}")))?;
     let slots = orbital_core::client::render_probe::played_render_facts(
         &schema,
@@ -3403,7 +3403,7 @@ orbital O {
         std::fs::write(&stale, resolved.to_string()).unwrap();
         let options = from_json(serde_json::json!({ "resolve": true, "path": stale.display().to_string() })).unwrap();
         let refused = ProgramHost.run("program/read", &[Value::String(String::new().into()), options]).unwrap_err();
-        assert!(refused.message.contains("type contract 999"), "{}", refused.message);
+        assert!(refused.message.contains("type contract version 999"), "{}", refused.message);
     }
 
     #[test]
@@ -4990,7 +4990,7 @@ orbital O {
         let value = from_json(serde_json::json!({ "behavior": "almadar-std/std-retry", "trait": "Retry" })).unwrap();
         let plain = json(&ProgramHost.run("behavior/describe", &[value.clone()]).expect("describe"));
         let knobs = plain["knobs"].as_array().unwrap();
-        assert_eq!(knobs.len(), 4, "{plain}");
+        assert_eq!(knobs.len(), 5, "{plain}");
         assert!(knobs.iter().all(|k| k.get("vector").is_none()));
         assert_eq!(plain["model"], "");
         let options = from_json(serde_json::json!({ "emit": { "success": "DESCRIBED", "failure": "DESCRIBE_FAILED" } })).unwrap();
