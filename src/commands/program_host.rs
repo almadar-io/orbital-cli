@@ -1627,6 +1627,7 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
     let credentials = StepCredentials::new();
     let answers = StepAnswers::new();
     if cost && live_host.is_none() {
+        orbital_core::alloc_meter::set_metering(true);
         kernel.set_cost_meter(orbital_core::alloc_meter::native_meter());
     }
     if cost && kernel.cost_meter().is_none() {
