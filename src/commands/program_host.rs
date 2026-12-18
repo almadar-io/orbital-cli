@@ -1129,6 +1129,7 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
                 orbital_core::KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
             );
             replay_kernel.register_schema(resolved).map_err(|e| anyhow::anyhow!("Failed to register {}: {e}", path.display()))?;
+            replay_kernel.set_runs_client_traits(true);
             &replay_kernel
         }
     };
@@ -4259,6 +4260,106 @@ orbital O {
             refused.message.starts_with("program/eval: ") && !refused.errors.is_empty(),
             "control: an invalid program is refused with its findings: {}",
             refused.message
+        );
+    }
+
+    const PAGE_CLIENT_PAIR: &str = r#"app page-client-pair [
+  version: "1.0.0",
+  description: "Two browser-run traits on one route page."
+]
+
+orbital PairOrbital {
+  entity Pair [runtime] {
+    id : string!
+    clip : string = ""
+  }
+
+  trait Picker -> Pair [client] {
+    initial: idle
+
+    state idle {
+      INIT -> idle
+      GO -> idle
+        (emit PICKED { value: @payload.value })
+    }
+
+    emits {
+      PICKED -> external {
+        value : string!
+      }
+    }
+
+    listens {
+      GO {
+        value : string!
+      }
+    }
+  }
+
+  trait Board -> Pair [client] {
+    initial: ready
+
+    state ready {
+      INIT -> ready
+      CHOSEN -> ready
+        (set @entity.clip @payload.clip)
+        (emit BUILT { clip: @entity.clip })
+    }
+
+    emits {
+      BUILT -> external {
+        clip : string!
+      }
+    }
+
+    listens {
+      Picker.PICKED -> CHOSEN with { clip: ?value }
+      CHOSEN {
+        clip : string!
+      }
+    }
+  }
+
+  page "/play" -> Picker, Board
+}
+"#;
+
+    #[test]
+    fn a_step_replay_delivers_between_the_browser_run_traits_of_a_route_page() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| {
+            crate::lower_lolo_file(path)
+        });
+        let host = ProgramHost;
+        let program = host
+            .run(
+                "program/read",
+                &[Value::String(PAGE_CLIENT_PAIR.to_string().into())],
+            )
+            .unwrap();
+        let requests = from_json(serde_json::json!([{ "orbital": "PairOrbital", "trait": "Picker", "from": "idle", "event": "GO", "payload": { "value": "walk" } }])).unwrap();
+        let played = json(
+            &host
+                .run("program/step", &[program, requests])
+                .expect("steps"),
+        );
+        let moved: Vec<(String, String)> = played[0]["result"]["outcomes"]
+            .as_array()
+            .expect("outcomes")
+            .iter()
+            .map(|o| {
+                (
+                    o["trait"].as_str().unwrap_or("").to_string(),
+                    o["event"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        assert!(
+            moved.contains(&("Board".to_string(), "CHOSEN".to_string())),
+            "no browser runs a replay's [client] traits, so it delivers to them itself: {moved:?}"
+        );
+        assert!(
+            moved.contains(&("Picker".to_string(), "GO".to_string())),
+            "control: the requested trait still runs first: {moved:?}"
         );
     }
 
