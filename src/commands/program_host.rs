@@ -385,7 +385,7 @@ pub(crate) fn resolve_vectors(
 /// keys in declaration order; nothing is written, so a program with lazy behaviors or locales is not refused.
 #[cfg(test)]
 pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Value> {
-    resolved_value_with(path, placements, false, false, false, false, false, &[])
+    resolved_value_with(path, placements, false, false, false, false, false, false, &[])
 }
 
 /// [`resolved_value`], with `owners`: the kernel's owners fact of the root program (`program/inputs { owners: true }`'s
@@ -394,7 +394,7 @@ pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Va
 /// (EXEC-LOAD-3) of the root program and of each lazy one, every finding a validation error (`code`, `path`, `message`,
 /// `entity?`, `field?`); nothing is registered. With `origin`: the root program's client origin table (`{ entries: [{ trait,
 /// event, origin }] }`, the table the kernel's client gate reads, G-CROSS-959), from the same registered kernel.
-pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, origin: bool, load_check: bool, hosts: bool, guests: bool, guest_paths: &[String]) -> anyhow::Result<Value> {
+pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, origin: bool, load_check: bool, hosts: bool, guests: bool, client_dropped: bool, guest_paths: &[String]) -> anyhow::Result<Value> {
     use orbital_compiler::phases::lazy::resolved_value as canonical;
     use orbital_core::value_serialize::to_value;
     let (entry, lazy) = super::dev::resolved_with_lazy(path)?;
@@ -427,6 +427,7 @@ pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, o
         .map(|(orbital, child)| Value::object(orbital_core::ValueMap::from_iter([("orbital".into(), orbital), ("program".into(), child)])))
         .collect::<Vec<_>>();
     let named_guests = if guests || !guest_paths.is_empty() { Some(guests_fact(path, resolved, &program, guests, guest_paths)?) } else { None };
+    let dropped = client_dropped.then(|| client_dropped_fact(&program));
     let hosts_orbitals = hosts.then(|| program.get("orbitals").cloned().unwrap_or_else(|| Value::array(Vec::new())));
     let mut answer = orbital_core::ValueMap::from_iter([("program".into(), program), ("lazy".into(), Value::array(lazy))]);
     if let Some(placed) = placed {
@@ -447,6 +448,9 @@ pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, o
     }
     if let Some(named) = named_guests {
         answer.insert("guests".into(), named);
+    }
+    if let Some(dropped) = dropped {
+        answer.insert("clientDropped".into(), dropped);
     }
     if let Some(checked) = checked {
         answer.insert("loadCheck".into(), checked);
@@ -555,6 +559,49 @@ fn shell_hosts_fact(targets: Option<&[orbital_core::client_hosts::ClientHost]>, 
     let tables = ASKS.iter().map(|text| serde_json::from_str::<HostAskTable>(text).map_err(|e| format!("host-asks.json: {e}"))).collect::<Result<Vec<_>, _>>()?;
     let pattern_tables = PATTERNS.iter().map(|text| serde_json::from_str::<PatternTable>(text).map_err(|e| format!("patterns.json: {e}"))).collect::<Result<Vec<_>, _>>()?;
     Ok(hosts_fact_with_patterns(targets, orbitals, &tables, &asks, &pattern_tables, &installed_patterns()))
+}
+
+/// Every trait a page of the program lists that the client program drops with its orbital: `[{ page, orbital, trait }]`,
+/// from `runs_on::client_program` itself, so the build the client gets and the check agree.
+fn client_dropped_fact(program: &Value) -> Value {
+    let kept = orbital_core::effects::runs_on::client_program(program.clone());
+    let names = |orbitals: Option<&Value>| -> std::collections::BTreeSet<String> {
+        orbitals
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o.get("traits").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    };
+    let surviving = names(kept.get("orbitals"));
+    let mut owner_of = std::collections::BTreeMap::new();
+    for orbital in program.get("orbitals").and_then(Value::as_array).into_iter().flatten() {
+        let orbital_name = orbital.get("name").and_then(Value::as_str).unwrap_or_default();
+        for name in names(Some(&Value::array(vec![orbital.clone()]))) {
+            owner_of.insert(name, orbital_name.to_string());
+        }
+    }
+    let mut dropped = Vec::new();
+    for orbital in kept.get("orbitals").and_then(Value::as_array).into_iter().flatten() {
+        for page in orbital.get("pages").and_then(Value::as_array).into_iter().flatten() {
+            for reference in page.get("traits").and_then(Value::as_array).into_iter().flatten() {
+                let Some(name) = reference.get("ref").and_then(Value::as_str) else { continue };
+                if surviving.contains(name) {
+                    continue;
+                }
+                if let Some(owner) = owner_of.get(name) {
+                    dropped.push(Value::object(orbital_core::ValueMap::from_iter([
+                        ("page".into(), page.get("name").cloned().unwrap_or(Value::Null)),
+                        ("orbital".into(), Value::String(owner.clone().into())),
+                        ("trait".into(), Value::String(name.to_string().into())),
+                    ])));
+                }
+            }
+        }
+    }
+    Value::array(dropped)
 }
 
 /// The owners fact of `schema` as the kernel computes it, from a kernel the program is only registered in.
@@ -1758,12 +1805,13 @@ impl ProgramHost {
         let load_check = answered(inspection.load_check, "loadCheck")?;
         let hosts = answered(inspection.hosts, "hosts")?;
         let guests = answered(inspection.guests, "guests")?;
+        let client_dropped = answered(inspection.client_dropped, "clientDropped")?;
         let guest_paths = inspection.guest_paths.clone().unwrap_or_default();
         if !guest_paths.is_empty() && !text_off {
             return Err(failure("program/read: `guestPaths` answers with `text: false` and no `output`".to_string()));
         }
         if text_off {
-            return resolved_value_with(path, placements, owners, origin, load_check, hosts, guests, &guest_paths).map_err(|e| failure(format!("program/read: {e}")));
+            return resolved_value_with(path, placements, owners, origin, load_check, hosts, guests, client_dropped, &guest_paths).map_err(|e| failure(format!("program/read: {e}")));
         }
         let with_text = inspection.text != Some(false);
         let read = resolved_read(path, output.as_deref())
@@ -3034,6 +3082,46 @@ orbital O {
         assert!(plain.get("hosts").is_none(), "control: no option, no hosts: {plain}");
         let refused = ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(serde_json::json!({ "resolve": true, "hosts": true, "path": bare.display().to_string() })).unwrap()]).unwrap_err();
         assert!(refused.message.contains("`hosts` answers with `text: false`"), "{}", refused.message);
+    }
+
+    const CLIENT_DROPPED_B: &str = "app b [\n  version: \"1.0.0\"\n]\n\norbital Assistant {\n  entity Note [runtime] {\n    id : string!\n  }\n\n  trait Navigate -> Note {\n    initial: idle\n    state idle {\n      INIT -> idle\n    }\n  }\n\n  trait Serve -> Note {\n    initial: idle\n    state idle {\n      INIT -> idle\n    }\n  }\n\n  page \"/assistant\" as AssistantPage -> Navigate\n  page http { host: \"0.0.0.0\", port: 8080, path: \"/\" } as Api -> Serve\n}\n";
+
+    fn client_dropped_program(omit: bool) -> String {
+        let omitted = if omit { "  omit { \"/assistant\" }\n" } else { "" };
+        format!("app a [\n  version: \"1.0.0\"\n]\n\nuses B from \"./b\"\n\norbital Assistant = B.orbitals.Assistant {{\n{omitted}}}\n\norbital Shell {{\n  entity Home [runtime] {{\n    id : string!\n  }}\n\n  trait HomeView -> Home {{\n    initial: idle\n    state idle {{\n      INIT -> idle\n    }}\n  }}\n\n  page \"/\" as HomePage -> HomeView, Navigate\n}}\n")
+    }
+
+    // G-CROSS-1139: a page that lists a trait of an orbital whose route pages an `omit {}` removed keeps that trait in the client program.
+    #[test]
+    fn client_dropped_is_empty_when_a_page_lists_a_trait_of_an_omitted_orbital() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("b.lolo"), CLIENT_DROPPED_B).unwrap();
+        let read = |omit: bool, file: &str| {
+            let path = dir.path().join(file);
+            std::fs::write(&path, client_dropped_program(omit)).unwrap();
+            json(&ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(serde_json::json!({ "resolve": true, "text": false, "clientDropped": true, "path": path.display().to_string() })).unwrap()]).expect("resolves"))
+        };
+        let omitted = read(true, "a.lolo");
+        let listed = omitted["program"]["orbitals"].as_array().unwrap().iter().flat_map(|o| o["pages"].as_array().cloned().unwrap_or_default()).any(|p| p["name"] == "HomePage" && p["traits"].as_array().is_some_and(|t| t.iter().any(|r| r["ref"].as_str().is_some_and(|n| n.ends_with("Navigate")))));
+        assert!(listed, "the page still lists the omitted orbital's trait: {omitted}");
+        let dropped = omitted["clientDropped"].as_array().unwrap_or_else(|| panic!("clientDropped: {omitted}"));
+        assert!(dropped.is_empty(), "the client program keeps the listed trait: {omitted}");
+        let plain = json(&ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(serde_json::json!({ "resolve": true, "text": false, "path": dir.path().join("a.lolo").display().to_string() })).unwrap()]).expect("resolves"));
+        assert!(plain.get("clientDropped").is_none(), "control: no option, no fact: {plain}");
+    }
+
+    #[test]
+    fn client_dropped_is_empty_when_the_orbital_keeps_a_route_page() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("b.lolo"), CLIENT_DROPPED_B).unwrap();
+        let path = dir.path().join("a.lolo");
+        std::fs::write(&path, client_dropped_program(false)).unwrap();
+        let answer = json(&ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(serde_json::json!({ "resolve": true, "text": false, "clientDropped": true, "path": path.display().to_string() })).unwrap()]).expect("resolves"));
+        assert_eq!(answer["clientDropped"], serde_json::json!([]), "control: no omit, nothing dropped: {answer}");
+        let refused = ProgramHost.run("program/read", &[Value::String(String::new().into()), from_json(serde_json::json!({ "resolve": true, "clientDropped": true, "path": path.display().to_string() })).unwrap()]).unwrap_err();
+        assert!(refused.message.contains("`clientDropped` answers with `text: false`"), "{}", refused.message);
     }
 
     // G-CROSS-709: the os-grants lint reads each guest a program names with `(behavior/ref ...)` and the grants it lacks.

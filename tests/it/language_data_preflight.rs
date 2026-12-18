@@ -20,7 +20,7 @@ pub(super) fn project(unreadable_access: bool) -> tempfile::TempDir {
     if unreadable_access {
         let ops_path = std.join("canonical-operators.json");
         let mut ops: serde_json::Value = from_json_str(&std::fs::read_to_string(&ops_path).unwrap()).unwrap();
-        ops["operators"]["kernel/commit"]["grant"][0]["access"] = serde_json::json!("an-access-this-orb-cannot-read");
+        ops["operators"]["kernel/submit"]["grant"][0]["access"] = serde_json::json!("an-access-this-orb-cannot-read");
         std::fs::write(&ops_path, ops.to_string()).unwrap();
     }
     std::fs::write(dir.path().join("a.lolo"), "orbital A {\n  entity A [runtime] {\n    n : number = 0\n  }\n}\n").unwrap();
