@@ -1633,15 +1633,18 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
         tracing::warn!(target: orbital_core::logging::ns::CLI, "program/step: cost was asked but this orb counts no allocations (no counting allocator), so no step carries a cost");
     }
     let _cost = cost.then(|| orbital_core::runtime::RuntimeKernel::cost_scope());
-    play_steps(kernel, &clock, &credentials, &answers, &defs, steps, live, keep_states, entity_after, &mut |trait_name, event, payload, settle_ms, session| match &live_host {
+    play_steps(kernel, &clock, &credentials, &answers, &defs, steps, live, keep_states, entity_after, &mut |trait_name, fire, payload, settle_ms, session| match &live_host {
         Some((host, _files)) => {
+            let orbital_core::step_replay::StepFire::Event(event) = fire else {
+                return Err("a tick step applies to a replay with no live host only".to_string());
+            };
             host.tap_completions();
             let played = host.dispatch(session, trait_name, orbital_core::RUNTIME_SINGLETON, event, payload).map_err(|e| e.to_string());
             settle_open_calls(host, settle_ms);
             let completions = host.take_completions();
             played.and_then(|dispatched| orbital_core::step_replay::with_completions(dispatched, completions))
         }
-        None => replay_dispatch(kernel, &credentials, &answers, trait_name, event, payload, session),
+        None => replay_dispatch(kernel, &credentials, &answers, trait_name, fire, payload, session),
     })
     .map_err(|refusal| anyhow::anyhow!(refusal.error))
 }
@@ -2477,12 +2480,19 @@ impl ProgramHost {
             Some(other) => return Err(failure(format!("{op}: options.report must be \"raw\", not {other}"))),
         };
         // A raw request is an `orb execute --steps` step: the kernel dispatch from the held state, no `from` to check.
-        let required: &[&str] = if raw { &["trait", "event"] } else { &["orbital", "trait", "from", "event"] };
+        let required: &[&str] = if raw { &["trait"] } else { &["orbital", "trait", "from"] };
         for r in &requests {
             for key in required.iter().copied() {
                 if !r.get(key).is_some_and(serde_json::Value::is_string) {
                     return Err(failure(format!("{op}: each request needs a {key}")));
                 }
+            }
+            match (r.get("event").is_some_and(|v| !v.is_null()), r.get("tick").is_some_and(|v| !v.is_null())) {
+                (true, true) => return Err(failure(format!("{op}: a request names an event or a tick, not both"))),
+                (false, false) => return Err(failure(format!("{op}: each request needs an event or a tick"))),
+                (true, false) if !r["event"].is_string() => return Err(failure(format!("{op}: each request needs a event"))),
+                (false, true) if !r["tick"].is_string() => return Err(failure(format!("{op}: each request needs a tick"))),
+                _ => {}
             }
             if r.get("entity").is_some_and(|e| !e.is_object()) {
                 return Err(failure(format!(
@@ -2540,6 +2550,7 @@ impl ProgramHost {
             let mut step = serde_json::json!({
                 "trait": field("trait").unwrap_or(serde_json::Value::Null),
                 "event": field("event").unwrap_or(serde_json::Value::Null),
+                "tick": field("tick").unwrap_or(serde_json::Value::Null),
                 "payload": field("payload").unwrap_or(serde_json::json!({})),
             });
             for key in ["from", "entity", "config", "now", "settleMs", "identity", "session", "credentials", "answers", "client", "held"] {
@@ -5303,6 +5314,22 @@ orbital O {
             "control: an invalid program is refused with its findings: {}",
             refused.message
         );
+    }
+
+    #[test]
+    fn step_accepts_a_tick_in_place_of_an_event_and_refuses_both_or_neither() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let host = ProgramHost;
+        let program = host.run("program/read", &[Value::String(NOTE.to_string().into())]).unwrap();
+        let refused = |request: serde_json::Value| {
+            host.run("program/step", &[program.clone(), from_json(serde_json::json!([request])).unwrap()]).unwrap_err().message
+        };
+        let both = refused(serde_json::json!({ "orbital": "NoteOrbital", "trait": "NoteView", "from": "idle", "event": "INIT", "tick": "bump" }));
+        assert!(both.contains("an event or a tick, not both"), "{both}");
+        let neither = refused(serde_json::json!({ "orbital": "NoteOrbital", "trait": "NoteView", "from": "idle" }));
+        assert!(neither.contains("needs an event or a tick"), "{neither}");
+        let unknown = refused(serde_json::json!({ "orbital": "NoteOrbital", "trait": "NoteView", "from": "idle", "tick": "nope" }));
+        assert!(!unknown.contains("needs"), "a tick request passes validation and the kernel names the unknown tick: {unknown}");
     }
 
     #[test]
