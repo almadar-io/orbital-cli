@@ -2199,18 +2199,18 @@ impl ProgramHost {
         from_json(source)
     }
 
-    fn resolve_behavior(&self, behavior: &str) -> Result<Value, SubstrateFailure> {
+    fn resolve_behavior(&self, behavior: &str, split_pages: bool) -> Result<Value, SubstrateFailure> {
         let path = reflect::behavior_source_path(behavior)
             .map_err(|e| failure(format!("behavior/resolve: {e}")))?;
-        resolved_behavior_program(&path, behavior).map_err(|e| failure(format!("behavior/resolve: {e}")))
+        resolved_behavior_program(&path, behavior, split_pages).map_err(|e| failure(format!("behavior/resolve: {e}")))
     }
 
     /// `behavior/resolve <behavior> { lazy: <file> }`: one `uses lazy` program of the behavior, resolved, by the file its
     /// lazy page names; a file the behavior has no lazy page for is refused `not-found`.
-    fn resolve_lazy_behavior(&self, behavior: &str, file: &str) -> Result<Value, SubstrateFailure> {
+    fn resolve_lazy_behavior(&self, behavior: &str, file: &str, split_pages: bool) -> Result<Value, SubstrateFailure> {
         let path = reflect::behavior_source_path(behavior)
             .map_err(|e| failure(format!("behavior/resolve: {e}")))?;
-        match resolved_lazy_program(&path, file) {
+        match resolved_lazy_program(&path, file, split_pages) {
             Ok(program) => Ok(program),
             Err(LazyRead::NotFound(message)) => Err(orbital_core::runtime::agent_ports::guest_failure(
                 orbital_core::runtime::os::OsErrorKind::NotFound,
@@ -2223,12 +2223,16 @@ impl ProgramHost {
 
 /// The resolved program at `path` as `behavior/resolve` answers it: client metadata, and, when it `uses lazy`, the
 /// `lazySource` its lazy programs are read from one file at a time (`behavior/resolve { lazy }`, `program/open`).
-fn resolved_behavior_program(path: &Path, behavior: &str) -> anyhow::Result<Value> {
-    let entry = crate::commands::dev::resolved_file(path)?;
+fn resolved_behavior_program(path: &Path, behavior: &str, split_pages: bool) -> anyhow::Result<Value> {
+    let entry = crate::commands::dev::resolved_file_split(path, split_pages)?;
     let mut program = orbital_core::value_serialize::to_value(entry.schema())?;
     with_client_metadata(&mut program);
     if let (false, Some(fields)) = (!entry.has_lazy(), program.as_object_mut()) {
-        fields.insert("lazySource".into(), Value::object(orbital_core::ValueMap::from_iter([("behavior".into(), Value::String(behavior.into()))])));
+        let mut source = orbital_core::ValueMap::from_iter([("behavior".into(), Value::String(behavior.into()))]);
+        if split_pages {
+            source.insert("splitPages".into(), Value::Bool(true));
+        }
+        fields.insert("lazySource".into(), Value::object(source));
     }
     Ok(program)
 }
@@ -2251,8 +2255,8 @@ impl std::fmt::Display for LazyRead {
 
 /// The `uses lazy` program of the resolved program at `path` whose file is `file`, as the kernel names a nested child
 /// (its path joined to its importer's folder), read from the lazy cache one page at a time.
-fn resolved_lazy_program(path: &Path, file: &str) -> Result<Value, LazyRead> {
-    let mut program = crate::commands::dev::resolved_lazy_page(path, file)
+fn resolved_lazy_program(path: &Path, file: &str, split_pages: bool) -> Result<Value, LazyRead> {
+    let mut program = crate::commands::dev::resolved_lazy_page(path, file, split_pages)
         .map_err(LazyRead::Failed)?
         .ok_or_else(|| LazyRead::NotFound(format!("{} has no lazy page whose file is `{file}`", path.display())))?;
     orbital_core::schema::normalize_fn_shapes(&mut program);
@@ -2904,9 +2908,9 @@ impl ProgramHost {
                 let behavior = Self::behavior_of(op, args.first())?;
                 let options = args.get(1).map(to_json).unwrap_or_default();
                 let file = options["lazy"].as_str().ok_or_else(|| failure(format!("{op}: `lazy` is the lazy page's file")))?;
-                self.resolve_lazy_behavior(&behavior, file)
+                self.resolve_lazy_behavior(&behavior, file, option_flag(args.get(1), "splitPages") == Some(true))
             }
-            "behavior/resolve" => self.resolve_behavior(&Self::behavior_of(op, args.first())?),
+            "behavior/resolve" => self.resolve_behavior(&Self::behavior_of(op, args.first())?, option_flag(args.get(1), "splitPages") == Some(true)),
             "program/compose" => self.compose(args),
             "program/eval" if has_option(args.get(1), "generate") => Self::eval_generate(&to_json(&args[1])),
             "program/eval" => self.eval(program_arg(op, args.first())?, args.get(1)),
@@ -3519,12 +3523,12 @@ orbital O {
     #[test]
     fn a_resolved_behavior_names_its_lazy_source_and_carries_no_lazy_program() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let with = resolved_behavior_program(&program_with_lazy_child(dir.path(), true), "pkg/with").expect("resolves");
+        let with = resolved_behavior_program(&program_with_lazy_child(dir.path(), true), "pkg/with", false).expect("resolves");
         let with = json(&with);
         assert_eq!(with["lazySource"], serde_json::json!({ "behavior": "pkg/with" }), "{with}");
         assert!(with.get("lazyPrograms").is_none(), "its lazy programs are read one at a time, never carried: {with}");
         assert!(with["lazyPages"][0]["orbRef"].is_string(), "the lazy page still names its file: {with}");
-        let without = json(&resolved_behavior_program(&program_with_lazy_child(dir.path(), false), "pkg/without").expect("resolves"));
+        let without = json(&resolved_behavior_program(&program_with_lazy_child(dir.path(), false), "pkg/without", false).expect("resolves"));
         assert!(without.get("lazySource").is_none(), "control: no lazy import, no lazy source: {without}");
     }
 
@@ -3532,28 +3536,38 @@ orbital O {
     fn a_resolved_behaviors_lazy_program_is_answered_by_the_file_its_lazy_page_names() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = program_with_lazy_child(dir.path(), true);
-        let with = json(&resolved_behavior_program(&file, "pkg/with").expect("resolves"));
+        let with = json(&resolved_behavior_program(&file, "pkg/with", false).expect("resolves"));
         let orb_ref = with["lazyPages"][0]["orbRef"].as_str().expect("the lazy page names its file").to_string();
-        let child = json(&resolved_lazy_program(&file, &orb_ref).expect("the child resolves"));
+        let child = json(&resolved_lazy_program(&file, &orb_ref, false).expect("the child resolves"));
         assert!(child["orbitals"].as_array().is_some_and(|o| o.iter().any(|o| o["name"] == "Kid")), "{child}");
-        let missing = resolved_lazy_program(&file, "lazy/Nowhere.orb").expect_err("an unknown file is refused");
+        let missing = resolved_lazy_program(&file, "lazy/Nowhere.orb", false).expect_err("an unknown file is refused");
         assert!(missing.to_string().contains("lazy/Nowhere.orb"), "{missing}");
     }
 
     #[test]
-    fn split_pages_from_the_environment_splits_a_resolved_behaviors_second_page() {
+    fn split_pages_option_splits_a_resolved_behaviors_second_page() {
         let dir = tempfile::tempdir().expect("tempdir");
         let site = dir.path().join("site.orb");
         std::fs::write(&site, TWO_PAGE_SITE).expect("write site");
-        std::env::set_var("ORB_SPLIT_PAGES", "1");
-        let split = json(&resolved_behavior_program(&site, "pkg/site").expect("resolves"));
-        std::env::remove_var("ORB_SPLIT_PAGES");
+        let split = json(&resolved_behavior_program(&site, "pkg/site", true).expect("resolves"));
         if let Ok(out) = std::env::var("P086_SPLIT_OUT") {
             std::fs::write(out, serde_json::to_string(&split).expect("split json")).expect("write split program");
         }
         assert!(split["lazyPages"].as_array().is_some_and(|pages| !pages.is_empty()), "a second page is a lazy part: {split}");
-        let control = json(&resolved_behavior_program(&site, "pkg/site").expect("resolves"));
-        assert!(control.get("lazyPages").is_none(), "control: without the environment nothing is split: {control}");
+        assert_eq!(split["lazySource"], serde_json::json!({ "behavior": "pkg/site", "splitPages": true }), "{split}");
+        let control = json(&resolved_behavior_program(&site, "pkg/site", false).expect("resolves"));
+        assert!(control.get("lazyPages").is_none(), "control: without the option nothing is split: {control}");
+    }
+
+    #[test]
+    fn a_plain_resolve_keeps_every_page_eager() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let site = dir.path().join("site.orb");
+        std::fs::write(&site, TWO_PAGE_SITE).expect("write site");
+        let plain = json(&resolved_behavior_program(&site, "pkg/site", false).expect("resolves"));
+        assert!(plain.get("lazyPages").is_none(), "no flag, no lazy pages: {plain}");
+        assert!(plain.get("lazySource").and_then(|s| s.get("splitPages")).is_none(), "no flag, no splitPages key: {plain}");
+        assert!(plain["orbitals"].as_array().is_some_and(|o| o.len() == 2), "both pages stay in the program: {plain}");
     }
 
     #[test]
@@ -3567,11 +3581,7 @@ orbital O {
         let old = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(&root).expect("cd root");
         let split = std::env::var("P086_WHOLE").is_err();
-        if split {
-            std::env::set_var("ORB_SPLIT_PAGES", "1");
-        }
-        let program = resolved_behavior_program(&path, &slug).expect("resolves");
-        std::env::remove_var("ORB_SPLIT_PAGES");
+        let program = resolved_behavior_program(&path, &slug, split).expect("resolves");
         std::env::set_current_dir(old).expect("back");
         std::fs::write(std::env::var("P086_SPLIT_OUT").expect("P086_SPLIT_OUT"), serde_json::to_string(&program).expect("json")).expect("write split program");
     }

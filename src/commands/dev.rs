@@ -552,7 +552,12 @@ fn store(
 /// The program at `path` resolved once per path and compiler settings in this process, reused while every file the
 /// resolution read, the program's own file included, is as it was read.
 pub(crate) fn resolved_file(path: &Path) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
-    let (options, key) = resolve_options(path, !orbital_core::runtime::memory_release::serving());
+    resolved_file_split(path, false)
+}
+
+/// [`resolved_file`] with the program's second and later pages split off as lazy parts when `split_pages`.
+pub(crate) fn resolved_file_split(path: &Path, split_pages: bool) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
+    let (options, key) = resolve_options(path, !orbital_core::runtime::memory_release::serving(), split_pages);
     if let Some(entry) = resolved_hit(&key, path) {
         return Ok(entry);
     }
@@ -659,7 +664,7 @@ fn resolved_by_child(key: &ResolvedKey, path: &Path) -> Option<std::sync::Arc<Re
 /// The bootloader's internal `__resolve` entry: resolve the program at `path` the way [`resolved_file`] does and store it
 /// in the disk cache before answering `{ stored }` (or `{ error }`) on stdout.
 pub(crate) fn resolve_child(path: &Path) -> serde_json::Value {
-    let (options, key) = resolve_options(path, false);
+    let (options, key) = resolve_options(path, false, false);
     match resolve_uncached(key, &options, path, true) {
         Ok(entry) => serde_json::json!({ "stored": !entry.read_as_it_is && LAZY_CACHE.is_some() }),
         Err(e) => serde_json::json!({ "error": e.to_string() }),
@@ -668,16 +673,16 @@ pub(crate) fn resolve_child(path: &Path) -> serde_json::Value {
 
 /// The program at `path` this process already resolved, whether or not every file it read is still unchanged: a caller
 /// that needs only part of it checks that part ([`ResolvedEntry::current_lazy_program`]).
-fn held_entry(path: &Path) -> Option<std::sync::Arc<ResolvedEntry>> {
-    let (_, key) = resolve_options(path, false);
+fn held_entry(path: &Path, split_pages: bool) -> Option<std::sync::Arc<ResolvedEntry>> {
+    let (_, key) = resolve_options(path, false, split_pages);
     RESOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key)
 }
 
 /// The options `path` resolves with (the lazy cache attached, and with `references` a session that collects the
 /// references the resolution resolves) and the key its resolution is held under.
-fn resolve_options(path: &Path, references: bool) -> (orbital_compiler::CompilerOptions, ResolvedKey) {
+fn resolve_options(path: &Path, references: bool, split_pages: bool) -> (orbital_compiler::CompilerOptions, ResolvedKey) {
     let mut options = orbital_compiler::CompilerOptions::from_env();
-    options.split_pages = std::env::var_os("ORB_SPLIT_PAGES").is_some();
+    options.split_pages = split_pages;
     if references {
         let session = orbital_compiler::phases::inline::InlineSession::default();
         session.collect_references();
@@ -702,10 +707,10 @@ pub(crate) fn resolved_file_for_prover(path: &Path) -> anyhow::Result<std::sync:
 }
 
 /// [`resolved_file`] once more after a lazy page it named left the lazy cache: the program is resolved again.
-fn resolved_file_again(path: &Path) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
-    let options = orbital_compiler::CompilerOptions::from_env();
-    RESOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&(path.to_path_buf(), settings_key(&options)));
-    resolved_file(path)
+fn resolved_file_again(path: &Path, split_pages: bool) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
+    let (_, key) = resolve_options(path, false, split_pages);
+    RESOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+    resolved_file_split(path, split_pages)
 }
 
 /// [`resolved_file`] holding the references its resolution resolved: an entry held without them (a serving process
@@ -715,7 +720,7 @@ pub(crate) fn resolved_file_with_references(path: &Path) -> anyhow::Result<std::
     if entry.references.is_some() || entry.read_as_it_is {
         return Ok(entry);
     }
-    let (options, key) = resolve_options(path, true);
+    let (options, key) = resolve_options(path, true, false);
     resolve_uncached(key, &options, path, false)
 }
 
@@ -738,7 +743,7 @@ pub(crate) fn resolved_with_lazy(path: &Path) -> anyhow::Result<(std::sync::Arc<
     match entry.lazy_resolved() {
         Ok(lazy) => Ok((entry, lazy)),
         Err(_) => {
-            let entry = resolved_file_again(path)?;
+            let entry = resolved_file_again(path, false)?;
             let lazy = entry.lazy_resolved()?;
             Ok((entry, lazy))
         }
@@ -746,13 +751,13 @@ pub(crate) fn resolved_with_lazy(path: &Path) -> anyhow::Result<(std::sync::Arc<
 }
 
 /// The `uses lazy` program of the program at `path` whose file is `file`; `Ok(None)` when it has none with that file.
-pub(crate) fn resolved_lazy_page(path: &Path, file: &str) -> anyhow::Result<Option<orbital_core::OrbitalSchema>> {
-    if let Some(page) = held_entry(path).and_then(|entry| entry.current_lazy_program(path, file)) {
+pub(crate) fn resolved_lazy_page(path: &Path, file: &str, split_pages: bool) -> anyhow::Result<Option<orbital_core::OrbitalSchema>> {
+    if let Some(page) = held_entry(path, split_pages).and_then(|entry| entry.current_lazy_program(path, file)) {
         return Ok(Some(page));
     }
-    match resolved_file(path)?.lazy_program(file) {
+    match resolved_file_split(path, split_pages)?.lazy_program(file) {
         Ok(page) => Ok(page),
-        Err(_) => Ok(resolved_file_again(path)?.lazy_program(file)?),
+        Err(_) => Ok(resolved_file_again(path, split_pages)?.lazy_program(file)?),
     }
 }
 
