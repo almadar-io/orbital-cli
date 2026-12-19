@@ -3572,7 +3572,7 @@ orbital O {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "tool: splits the rasm program on demand"]
     fn p_086_split_rasm_program() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().expect("root");
         let source = std::env::var("P086_SOURCE").unwrap_or_else(|_| "app/organisms/std-accounting-rasm.lolo".to_string());
