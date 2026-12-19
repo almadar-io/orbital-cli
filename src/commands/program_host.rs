@@ -462,8 +462,8 @@ pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, o
 fn guest_specs(value: &Value, found: &mut Vec<String>) {
     match value {
         Value::Array(items) => {
-            let items: Vec<&Value> = items.iter().collect();
-            if let [Value::String(head), Value::String(spec)] = items.as_slice() {
+            let items: &[Value] = items.as_boxed().unwrap_or_default();
+            if let [Value::String(head), Value::String(spec)] = items {
                 if head.to_string() == "behavior/ref" {
                     let spec = spec.to_string();
                     if !found.contains(&spec) {
@@ -578,26 +578,26 @@ fn client_dropped_fact(program: &Value) -> Value {
     let kept = orbital_core::effects::runs_on::client_program(program.clone());
     let names = |orbitals: Option<&Value>| -> std::collections::BTreeSet<String> {
         orbitals
-            .and_then(Value::as_array)
+            .and_then(Value::as_boxed_list)
             .into_iter()
             .flatten()
-            .filter_map(|o| o.get("traits").and_then(Value::as_array))
+            .filter_map(|o| o.get("traits").and_then(Value::as_boxed_list))
             .flatten()
             .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
             .collect()
     };
     let surviving = names(kept.get("orbitals"));
     let mut owner_of = std::collections::BTreeMap::new();
-    for orbital in program.get("orbitals").and_then(Value::as_array).into_iter().flatten() {
+    for orbital in program.get("orbitals").and_then(Value::as_boxed_list).into_iter().flatten() {
         let orbital_name = orbital.get("name").and_then(Value::as_str).unwrap_or_default();
         for name in names(Some(&Value::array(vec![orbital.clone()]))) {
             owner_of.insert(name, orbital_name.to_string());
         }
     }
     let mut dropped = Vec::new();
-    for orbital in kept.get("orbitals").and_then(Value::as_array).into_iter().flatten() {
-        for page in orbital.get("pages").and_then(Value::as_array).into_iter().flatten() {
-            for reference in page.get("traits").and_then(Value::as_array).into_iter().flatten() {
+    for orbital in kept.get("orbitals").and_then(Value::as_boxed_list).into_iter().flatten() {
+        for page in orbital.get("pages").and_then(Value::as_boxed_list).into_iter().flatten() {
+            for reference in page.get("traits").and_then(Value::as_boxed_list).into_iter().flatten() {
                 let Some(name) = reference.get("ref").and_then(Value::as_str) else { continue };
                 if surviving.contains(name) {
                     continue;
@@ -2712,6 +2712,8 @@ impl ProgramHost {
             return Err(failure("program/compose: expected a list of programs"));
         };
         let programs = list
+            .as_boxed()
+            .unwrap_or_default()
             .iter()
             .map(|p| program_value_arg(op, Some(p)))
             .collect::<Result<Vec<_>, _>>()?;
@@ -2749,7 +2751,7 @@ impl ProgramHost {
             .ok_or_else(|| failure("program/compose: options must name the app (appName)"))?;
         let mut carried = orbital_core::ValueMap::new();
         let mut lazy_source: Option<Value> = None;
-        for program in list {
+        for program in list.as_boxed().unwrap_or_default() {
             let Value::Object(fields) = program else { continue };
             if let Some(source) = fields.get("lazySource").filter(|s| !matches!(s, Value::Null)) {
                 match &lazy_source {
