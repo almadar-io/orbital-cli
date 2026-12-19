@@ -3483,12 +3483,12 @@ orbital O {
         let printed: Value = orbital_core::json_value::program_from_json::<Value>(resolved_read(&source, None).map(|r| r.text).expect("orb resolve").as_bytes())
             .expect("reads back");
         let direct = resolved_value(&source, false).expect("resolved value");
-        assert_eq!(direct.get_path("program"), Some(&printed));
-        assert_eq!(direct.get_path("lazy"), Some(&Value::array(Vec::<Value>::new())));
+        assert_eq!(direct.get_path("program").as_deref(), Some(&printed));
+        assert_eq!(direct.get_path("lazy").as_deref(), Some(&Value::array(Vec::<Value>::new())));
         let other = std::fs::write(&source, NOTE.replacen("note-pad", "note-other", 1));
         other.unwrap();
         let changed = resolved_value(&source, false).expect("resolved value");
-        assert_ne!(changed.get_path("program"), Some(&printed), "control: another program is another value");
+        assert_ne!(changed.get_path("program").as_deref(), Some(&printed), "control: another program is another value");
     }
 
     #[test]
@@ -3615,7 +3615,7 @@ orbital O {
         std::fs::write(&source, AWAITING).unwrap();
         let (typed, lazy) = ProgramHost.resolved_program(&source.display().to_string()).expect("typed read");
         let value = resolved_value(&source, false).expect("resolved value");
-        let through: orbital_core::OrbitalSchema = serde_json::from_value(json(value.get_path("program").expect("program"))).expect("a schema");
+        let through: orbital_core::OrbitalSchema = serde_json::from_value(json(&value.get_path("program").expect("program"))).expect("a schema");
         let typed_json = serde_json::to_value(&typed).unwrap();
         assert_eq!(typed_json, serde_json::to_value(&through).unwrap());
         assert!(lazy.is_empty());
@@ -3626,7 +3626,7 @@ orbital O {
         assert!(as_it_is.resolved.is_some());
         assert_eq!(serde_json::to_value(&as_it_is).unwrap()["orbitals"], typed_json["orbitals"], "a resolved file is opened as it is, await renders included");
         let old_route = resolved_value(&resolved_file, false).expect("resolved value of the resolved file");
-        let old_schema: orbital_core::OrbitalSchema = serde_json::from_value(json(old_route.get_path("program").expect("program"))).expect("a schema");
+        let old_schema: orbital_core::OrbitalSchema = serde_json::from_value(json(&old_route.get_path("program").expect("program"))).expect("a schema");
         assert_eq!(format!("{as_it_is:#?}"), format!("{old_schema:#?}"), "the typed read of a resolved file is the schema the value route built, field for field and in order");
         let refused = ProgramHost.resolved_program("awaiting.orb").expect_err("control: a relative path is refused");
         assert!(refused.message.contains("absolute"), "{}", refused.message);
