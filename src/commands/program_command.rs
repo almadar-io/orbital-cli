@@ -387,6 +387,11 @@ pub(crate) fn update_notice(argv: &[String], cwd: &Path, user_store: &Path) {
     }
 }
 
+/// Where this user's compiled islands are kept (`~/.orb/cache/islands`); none without a usable home.
+fn islands_cache_dir() -> Option<std::path::PathBuf> {
+    orbital_core::runtime::os_host::OsAnchors::of_process().home.map(|home| home.join(".orb").join("cache").join("islands"))
+}
+
 /// `orb run <program>`, booted: the program on the substrate host, `INIT` mounted on every trait.
 pub(crate) fn boot_run(
     program: &Path,
@@ -396,11 +401,16 @@ pub(crate) fn boot_run(
     let host = orbital_shell_rust::host::SubstratePort(std::sync::Arc::new(
         crate::commands::program_host::ProgramHost,
     ));
-    let runtime = orbital_shell_rust::host::boot::boot_file(
+    let config = orbital_shell_rust::host::HostConfig {
+        substrate: Some(host),
+        compile_islands: islands_cache_dir(),
+        ..orbital_shell_rust::host::HostConfig::default()
+    };
+    let runtime = orbital_shell_rust::host::boot::boot_file_with(
         &resolved.path(),
         &std::env::vars().collect(),
         trace,
-        Some(host),
+        config,
     )?;
     orbital_shell_rust::host::run::mount_init(
         &runtime,
@@ -459,6 +469,7 @@ pub(crate) fn run_handoff(answer: CommandAnswer) -> anyhow::Result<()> {
         &std::env::vars().collect(),
         false,
         unconnected_session_expiry,
+        islands_cache_dir(),
     )?;
     orbital_shell_rust::host::run::mount_init(
         &runtime,
