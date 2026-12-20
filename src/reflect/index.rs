@@ -397,6 +397,7 @@ pub(crate) fn package_rows(packages: &[BehaviorPackage], pi: usize, depth: RowDe
     let next = std::sync::atomic::AtomicUsize::new(0);
     type Slot = std::sync::Mutex<Option<anyhow::Result<Option<BehaviorRow>>>>;
     let slots: Vec<Slot> = files.iter().map(|_| Slot::default()).collect();
+    #[allow(clippy::disallowed_methods)] // the reflect index workers: parallel file read and parse, never a kernel step
     let spawned = std::thread::scope(|scope| -> anyhow::Result<()> {
         for _ in 0..WORKERS.min(files.len()) {
             std::thread::Builder::new().stack_size(WORKER_STACK).spawn_scoped(scope, || {
