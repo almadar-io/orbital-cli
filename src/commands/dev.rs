@@ -631,6 +631,7 @@ thread_local! {
 fn resolve_uncached(key: ResolvedKey, options: &orbital_compiler::CompilerOptions, path: &Path, store_now: bool) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
     #[cfg(test)]
     RESOLVES_FROM_SOURCE.with(|n| n.set(n.get() + 1));
+    let _epoch = orbital_core::read_set::epoch();
     orbital_core::read_set::begin();
     let parsed = orbital_core::read_set::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path.display(), e))
