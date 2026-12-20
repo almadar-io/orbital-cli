@@ -455,6 +455,7 @@ pub(crate) fn run_handoff(answer: CommandAnswer) -> anyhow::Result<()> {
         anyhow::anyhow!("orb-run: server needs orb-app, the resolved app its lazy files sit beside")
     })?;
     let unconnected_session_expiry = session_expiry(header("orb-session-expiry-minutes"))?;
+    let (body, rows) = handoff_body(body, header("orb-rows"))?;
     let schema: orbital_core::OrbitalSchema = orbital_core::json_value::program_from_json(body.as_bytes())
         .map_err(|e| anyhow::anyhow!("orb-run: server: the body is not a program: {e}"))?;
     drop(body);
@@ -470,6 +471,7 @@ pub(crate) fn run_handoff(answer: CommandAnswer) -> anyhow::Result<()> {
         false,
         unconnected_session_expiry,
         islands_cache_dir(),
+        rows,
     )?;
     orbital_shell_rust::host::run::mount_init(
         &runtime,
@@ -478,6 +480,25 @@ pub(crate) fn run_handoff(answer: CommandAnswer) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("INIT: {e}"))?;
     hold(&runtime, &stop);
     Ok(())
+}
+
+/// The hand-off's body: the program text itself, or with `orb-rows: body` a JSON object `{ "program": <the program text>, "rows": [{ entity, rows }] }`
+/// whose rows are the planned mock dataset the booted program starts with; a header naming another shape is refused.
+fn handoff_body(body: String, rows_header: Option<&str>) -> anyhow::Result<(String, Option<orbital_core::Value>)> {
+    match rows_header {
+        None => Ok((body, None)),
+        Some("body") => {
+            #[derive(serde::Deserialize)]
+            struct Seeded {
+                program: String,
+                rows: orbital_core::Value,
+            }
+            let Seeded { program, rows } = serde_json::from_str(&body)
+                .map_err(|e| anyhow::anyhow!("orb-run: server: orb-rows: body: the body is not {{ program, rows }}: {e}"))?;
+            Ok((program, Some(rows)))
+        }
+        Some(other) => anyhow::bail!("orb-run: server: orb-rows {other:?} is not a shape the hand-off carries; `body` is"),
+    }
 }
 
 /// The hand-off's `orb-session-expiry-minutes`: how long a session whose live stream never opened may stay quiet
@@ -494,6 +515,27 @@ fn session_expiry(minutes: Option<&str>) -> anyhow::Result<Option<std::time::Dur
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_hand_offs_seeded_body_splits_into_the_program_text_and_its_rows() {
+        let body = serde_json::json!({ "program": "{\"name\":\"a\"}", "rows": [{ "entity": "Note", "rows": [{ "id": "n1" }] }] }).to_string();
+        let (program, rows) = super::handoff_body(body, Some("body")).unwrap();
+        assert_eq!(program, "{\"name\":\"a\"}");
+        assert!(matches!(rows, Some(orbital_core::Value::Array(_))));
+    }
+
+    #[test]
+    fn control_a_hand_off_with_no_rows_header_keeps_its_body_and_has_no_rows() {
+        let (program, rows) = super::handoff_body("{\"name\":\"a\"}".into(), None).unwrap();
+        assert_eq!(program, "{\"name\":\"a\"}");
+        assert!(rows.is_none());
+    }
+
+    #[test]
+    fn edge_a_seeded_body_missing_its_rows_or_an_unknown_rows_header_is_refused() {
+        assert!(super::handoff_body("{\"program\":\"x\"}".into(), Some("body")).is_err());
+        assert!(super::handoff_body("x".into(), Some("file")).is_err());
+    }
+
     #[test]
     fn the_hand_offs_session_expiry_minutes_become_the_hosts_expiry() {
         assert_eq!(super::session_expiry(Some("30")).unwrap(), Some(std::time::Duration::from_secs(1800)));
