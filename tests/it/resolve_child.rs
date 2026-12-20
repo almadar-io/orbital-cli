@@ -134,7 +134,7 @@ fn resolve_wall(program: &std::path::Path) -> (std::time::Duration, String) {
         .into_iter()
         .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("program-")))
         .map(|p| {
-            let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).expect("reads the stored program")).expect("a stored program is JSON");
+            let stored = orbital_core::blobs::blob_json(&std::fs::read(&p).expect("reads the stored program")).expect("a stored program reads back with its `$def` references expanded");
             Sha256::digest(serde_json::to_vec(&serde_json::json!([stored["schema"], stored["lazy"]])).expect("serializes"))
         })
         .map(|d| d.iter().map(|b| format!("{b:02x}")).collect::<String>())
