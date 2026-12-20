@@ -533,7 +533,7 @@ fn store(
         return Ok(entry);
     }
     if let (Some(cache), true) = (LAZY_CACHE.as_ref(), store_now) {
-        cache.put_program(&key, &entry);
+        tracing::info_span!(target: orbital_core::logging::ns::CLI, "store").in_scope(|| cache.put_program(&key, &entry));
     } else if let Some(cache) = LAZY_CACHE.as_ref() {
         let (cache, stored, key) = (std::sync::Arc::clone(cache), std::sync::Arc::clone(&entry), key.clone());
         std::thread::spawn(move || {
@@ -628,7 +628,7 @@ fn resolve_uncached(key: ResolvedKey, options: &orbital_compiler::CompilerOption
     let parsed = orbital_core::read_set::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path.display(), e))
         .and_then(|content| {
-            crate::utils::parse_schema_auto(&content, &path.display().to_string())
+            tracing::info_span!(target: orbital_core::logging::ns::CLI, "parse").in_scope(|| crate::utils::parse_schema_auto(&content, &path.display().to_string()))
                 .map_err(|e| anyhow::anyhow!("Failed to parse {}: {}", path.display(), e))
         });
     let schema = match parsed {

@@ -34,7 +34,8 @@ fn resolve_child(program: &std::path::Path, derived: &std::path::Path) -> serde_
 }
 
 fn resolve_child_for(program: &std::path::Path, derived: &std::path::Path, toolchain: Option<&str>) -> serde_json::Value {
-    let mut command = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_orb")));
+    let orb = std::env::var("P086_R_ORB").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(env!("CARGO_BIN_EXE_orb")));
+    let mut command = Command::new(orb);
     command.arg("__resolve").arg(program);
     if let Some(toolchain) = toolchain {
         command.arg("--toolchain").arg(toolchain);
@@ -105,4 +106,68 @@ fn control_a_child_given_its_own_toolchain_stores() {
     let child = mismatch["toolchainMismatch"]["child"].as_str().expect("the child names its key").to_string();
     assert_eq!(resolve_child_for(&program, &derived, Some(&child)), serde_json::json!({ "stored": true }));
     assert_eq!(stored_programs(&derived), 1);
+}
+
+const REFERENCE_APPS: [(&str, &str); 4] = [
+    ("friday", "packages/almadar-behaviors/behaviors/lolo/project-friday/organisms/project-friday.lolo"),
+    ("accounting", "packages/almadar-behaviors/behaviors/lolo/app/organisms/std-accounting-rasm.lolo"),
+    ("trait-wars", "packages/almadar-behaviors/behaviors/lolo/trait-wars/organisms/trait-wars.lolo"),
+    ("kflow", "packages/almadar-behaviors/behaviors/lolo/kflow/organisms/std-kflow.lolo"),
+];
+
+fn almadar_root() -> PathBuf {
+    PathBuf::from(std::env::var("ALMADAR_ROOT").expect("ALMADAR_ROOT names the repo root"))
+}
+
+fn resolve_wall(program: &std::path::Path) -> (std::time::Duration, String) {
+    use sha2::{Digest, Sha256};
+    let derived = tempfile::TempDir::new().expect("temp dir");
+    let started = std::time::Instant::now();
+    let answer = resolve_child(program, derived.path());
+    let wall = started.elapsed();
+    assert_eq!(answer, serde_json::json!({ "stored": true }), "{}", program.display());
+    let mut digests: Vec<String> = walk(derived.path())
+        .into_iter()
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("program-")))
+        .map(|p| {
+            let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).expect("reads the stored program")).expect("a stored program is JSON");
+            Sha256::digest(serde_json::to_vec(&serde_json::json!([stored["schema"], stored["lazy"]])).expect("serializes"))
+        })
+        .map(|d| d.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        .collect();
+    digests.sort();
+    (wall, digests.join("+"))
+}
+
+#[test]
+#[ignore = "tool: records the resolved bytes of the reference apps (P-086 R digest gate)"]
+fn p_086_r_resolved_program_digests() {
+    let root = almadar_root();
+    let mut lines = Vec::new();
+    for (name, rel) in REFERENCE_APPS {
+        let (wall, digest) = resolve_wall(&root.join(rel));
+        println!("{name}: resolved in {wall:?}");
+        lines.push(format!("{name} {digest}"));
+    }
+    let recorded = lines.join("\n") + "\n";
+    if let Ok(target) = std::env::var("P086_R_DIGESTS_WRITE") {
+        std::fs::write(&target, &recorded).expect("writes the digests");
+        return;
+    }
+    let baseline_file = std::env::var("P086_R_DIGESTS").expect("P086_R_DIGESTS_WRITE records, P086_R_DIGESTS compares");
+    let baseline = std::fs::read_to_string(&baseline_file).expect("reads the recorded digests");
+    let changed: Vec<&str> = lines
+        .iter()
+        .filter(|line| !baseline.lines().any(|b| b == line.as_str()))
+        .map(|line| line.split(' ').next().unwrap_or(line))
+        .collect();
+    assert!(changed.is_empty(), "resolved program digest changed for: {}", changed.join(", "));
+}
+
+#[test]
+#[ignore = "tool: times a cold resolve per phase (P-086 R)"]
+fn p_086_r_resolve_bench() {
+    let app = std::env::var("P086_R_APP").map(PathBuf::from).unwrap_or_else(|_| almadar_root().join(REFERENCE_APPS[0].1));
+    let (wall, _) = resolve_wall(&app);
+    println!("cold resolve of {}: {wall:?}", app.display());
 }
