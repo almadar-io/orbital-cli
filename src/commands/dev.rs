@@ -562,6 +562,7 @@ pub(crate) fn resolved_file(path: &Path) -> anyhow::Result<std::sync::Arc<Resolv
 
 /// [`resolved_file`] with the program's second and later pages split off as lazy parts when `split_pages`.
 pub(crate) fn resolved_file_split(path: &Path, split_pages: bool) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
+    let _epoch = orbital_core::read_set::epoch();
     let (options, key) = resolve_options(path, !orbital_core::runtime::memory_release::serving(), split_pages);
     if let Some(entry) = resolved_hit(&key, path) {
         return Ok(entry);
@@ -788,6 +789,7 @@ pub(crate) fn resolved_with_lazy(path: &Path) -> anyhow::Result<(std::sync::Arc<
 
 /// The `uses lazy` program of the program at `path` whose file is `file`; `Ok(None)` when it has none with that file.
 pub(crate) fn resolved_lazy_page(path: &Path, file: &str, split_pages: bool) -> anyhow::Result<Option<orbital_core::OrbitalSchema>> {
+    let _epoch = orbital_core::read_set::epoch();
     if let Some(page) = held_entry(path, split_pages).and_then(|entry| entry.current_lazy_program(path, file)) {
         return Ok(Some(page));
     }
@@ -925,6 +927,7 @@ fn cached_resolve(
     key: &str,
     build: impl FnOnce() -> anyhow::Result<ResolvedProgram>,
 ) -> anyhow::Result<ResolvedProgram> {
+    let _epoch = orbital_core::read_set::epoch();
     let entry = cache.join(format!("{stem}-{key}"));
     if entry.join("program.orb").is_file() {
         let _read = entry_lock(cache, stem, key, false)?;

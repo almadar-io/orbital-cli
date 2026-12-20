@@ -70,6 +70,7 @@ pub(crate) fn resolve_from(spec: &str, from: Option<&Path>) -> anyhow::Result<Re
 }
 
 fn resolve_kept(kept: &std::sync::Mutex<Vec<KeptLoad>>, key: LoadKey) -> anyhow::Result<Resolved> {
+    let _epoch = orbital_core::read_set::epoch();
     {
         let mut loads = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(at) = loads.iter().position(|load| load.key == key && load.reads.is_current()) {

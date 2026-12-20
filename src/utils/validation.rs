@@ -187,6 +187,7 @@ fn prepared_key(path: &std::path::Path, patterns_path: Option<&std::path::Path>,
 /// The program at `path` validated up to the lint's findings; `None` when it does not get that far (unread, unparsed,
 /// refused), which the full report answers itself.
 fn prepare(path: &std::path::Path, patterns_path: Option<&std::path::Path>, services_path: Option<&std::path::Path>) -> Option<std::sync::Arc<Prepared>> {
+    let _epoch = orbital_core::read_set::epoch();
     orbital_core::read_set::begin();
     orbital_core::read_set::note(path);
     let prepared = (|| {
@@ -242,6 +243,7 @@ pub(crate) fn prepared_validation_report(
     services_path: Option<&std::path::Path>,
     deny_warnings: bool,
 ) -> anyhow::Result<ValidationJsonOutput> {
+    let _epoch = orbital_core::read_set::epoch();
     if language_data_finding().is_some() || orbital_compiler::phases::validation::report::discovery_refusal(&orbital_compiler::CompilerOptions::from_env()).is_some() {
         return validation_report(path, patterns_path, services_path, deny_warnings, &[]);
     }
@@ -283,6 +285,7 @@ fn findings_report_reading(
     program_findings: &[ProgramFinding],
     resolution: Resolution,
 ) -> anyhow::Result<Report> {
+    let _epoch = orbital_core::read_set::epoch();
     if let Some(refused) = language_data_finding() {
         return Ok(Report::refused(refused));
     }
