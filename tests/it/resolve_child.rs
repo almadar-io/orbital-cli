@@ -36,6 +36,9 @@ fn resolve_child(program: &std::path::Path, derived: &std::path::Path) -> serde_
 fn resolve_child_for(program: &std::path::Path, derived: &std::path::Path, toolchain: Option<&str>) -> serde_json::Value {
     let orb = std::env::var("P086_R_ORB").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(env!("CARGO_BIN_EXE_orb")));
     let mut command = Command::new(orb);
+    if let Ok(frozen) = std::env::var("P086_R_ROOT") {
+        command.current_dir(&frozen).env("ALMADAR_ROOT", &frozen);
+    }
     command.arg("__resolve").arg(program);
     if let Some(toolchain) = toolchain {
         command.arg("--toolchain").arg(toolchain);
@@ -115,8 +118,9 @@ const REFERENCE_APPS: [(&str, &str); 4] = [
     ("kflow", "packages/almadar-behaviors/behaviors/lolo/kflow/organisms/std-kflow.lolo"),
 ];
 
+/// The tree the tools resolve: `P086_R_ROOT`, a frozen copy of the packages so peers' edits never move a digest, else `ALMADAR_ROOT`.
 fn almadar_root() -> PathBuf {
-    PathBuf::from(std::env::var("ALMADAR_ROOT").expect("ALMADAR_ROOT names the repo root"))
+    PathBuf::from(std::env::var("P086_R_ROOT").or_else(|_| std::env::var("ALMADAR_ROOT")).expect("P086_R_ROOT or ALMADAR_ROOT names the tree"))
 }
 
 fn resolve_wall(program: &std::path::Path) -> (std::time::Duration, String) {
