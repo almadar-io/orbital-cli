@@ -493,7 +493,7 @@ fn handoff_body(body: String, rows_header: Option<&str>) -> anyhow::Result<(Stri
                 program: String,
                 rows: orbital_core::Value,
             }
-            let Seeded { program, rows } = serde_json::from_str(&body)
+            let Seeded { program, rows } = orbital_core::json_value::from_json_str(&body)
                 .map_err(|e| anyhow::anyhow!("orb-run: server: orb-rows: body: the body is not {{ program, rows }}: {e}"))?;
             Ok((program, Some(rows)))
         }
