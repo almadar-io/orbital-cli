@@ -429,7 +429,7 @@ impl orbital_compiler::phases::lazy::LazyResolveCache for DerivedLazyCache {
         orbital_core::intern::scope(|| orbital_core::json_value::from_json_slice(&raw)).ok()
     }
 
-    fn put(&self, slot: &str, key: &str, entry: orbital_compiler::phases::lazy::CachedLazy) {
+    fn put(&self, slot: &str, key: &str, entry: orbital_compiler::phases::lazy::CachedLazyRef<'_>) {
         let slot_file = self.dir.join(format!("{slot}.slot"));
         let stored = orbital_core::def_refs::to_vec_with_defs(&entry).map_err(std::io::Error::other).and_then(|bytes| self.write(&format!("{key}.json"), &bytes));
         if let Err(e) = stored.and_then(|_| {
@@ -475,13 +475,17 @@ impl DerivedLazyCache {
         format!("program-{id}.json")
     }
 
-    /// Stores `entry` as the program `key` names, replacing what was stored for it.
-    fn put_program(&self, key: &ResolvedKey, entry: &ResolvedEntry) {
+    /// Stores `entry` as the program `key` names, replacing what was stored for it; the bytes written, when it was.
+    fn put_program(&self, key: &ResolvedKey, entry: &ResolvedEntry) -> Option<usize> {
         let stored = orbital_core::def_refs::to_vec_with_defs(&StoringProgram { schema: &entry.schema, lazy: &entry.lazy, reads: &entry.reads, references: entry.references.as_ref() })
             .map_err(std::io::Error::other)
-            .and_then(|bytes| self.write(&Self::program_file(key), &bytes));
-        if let Err(e) = stored {
-            tracing::debug!(target: "almadar:cli:resolve-cache", dir = %self.dir.display(), path = %key.0.display(), error = %e, "program not stored");
+            .and_then(|bytes| self.write(&Self::program_file(key), &bytes).map(|()| bytes.len()));
+        match stored {
+            Ok(len) => Some(len),
+            Err(e) => {
+                tracing::debug!(target: "almadar:cli:resolve-cache", dir = %self.dir.display(), path = %key.0.display(), error = %e, "program not stored");
+                None
+            }
         }
     }
 
@@ -532,10 +536,12 @@ fn store(
     if read_as_it_is {
         return Ok(entry);
     }
+    let mut stored_bytes = None;
     if let (Some(cache), true) = (LAZY_CACHE.as_ref(), store_now) {
-        tracing::info_span!(target: orbital_core::logging::ns::CLI, "store").in_scope(|| cache.put_program(&key, &entry));
+        stored_bytes = tracing::info_span!(target: orbital_core::logging::ns::CLI, "store").in_scope(|| cache.put_program(&key, &entry));
     } else if let Some(cache) = LAZY_CACHE.as_ref() {
         let (cache, stored, key) = (std::sync::Arc::clone(cache), std::sync::Arc::clone(&entry), key.clone());
+        #[allow(clippy::disallowed_methods)] // the program cache write: file I/O, never a kernel step
         std::thread::spawn(move || {
             cache.put_program(&key, &stored);
             orbital_core::runtime::memory_release::release_freed_memory();
@@ -547,7 +553,7 @@ fn store(
         target: "almadar:cli:resolve-cache",
         path = %path.display(),
         outcome = "miss",
-        resolved_bytes = ?serde_json::to_vec(&entry.schema).map(|b| b.len()).map_err(|e| e.to_string()),
+        stored_bytes = ?stored_bytes,
         entries = resolved.len(),
         "resolve cache"
     );
@@ -1067,7 +1073,7 @@ mod tests {
     #[test]
     fn a_resolved_lazy_behavior_stored_on_disk_is_read_back_by_a_later_process() {
         let root = tempfile::tempdir().unwrap();
-        DerivedLazyCache::in_dir(root.path(), "tool-a").put("slot-1", "key-1", cached("Late"));
+        DerivedLazyCache::in_dir(root.path(), "tool-a").put("slot-1", "key-1", cached("Late").as_ref());
         let later = DerivedLazyCache::in_dir(root.path(), "tool-a");
         assert_eq!(later.get("key-1").map(|e| e.resolved.orbital), Some("Late".to_string()));
         assert!(later.get("key-2").is_none(), "control: a key never stored is a miss");
@@ -1077,9 +1083,9 @@ mod tests {
     fn storing_a_lazy_behavior_again_replaces_its_older_entry_and_keeps_other_behaviors() {
         let root = tempfile::tempdir().unwrap();
         let cache = DerivedLazyCache::in_dir(root.path(), "tool-a");
-        cache.put("slot-1", "old", cached("Late"));
-        cache.put("slot-2", "other", cached("Other"));
-        cache.put("slot-1", "new", cached("Late"));
+        cache.put("slot-1", "old", cached("Late").as_ref());
+        cache.put("slot-2", "other", cached("Other").as_ref());
+        cache.put("slot-1", "new", cached("Late").as_ref());
         assert!(cache.get("old").is_none(), "the slot's older entry is gone");
         assert!(cache.get("new").is_some() && cache.get("other").is_some());
     }
@@ -1088,7 +1094,7 @@ mod tests {
     fn edge_an_unreadable_entry_and_another_toolchains_entry_are_misses() {
         let root = tempfile::tempdir().unwrap();
         let cache = DerivedLazyCache::in_dir(root.path(), "tool-a");
-        cache.put("slot-1", "key-1", cached("Late"));
+        cache.put("slot-1", "key-1", cached("Late").as_ref());
         assert!(DerivedLazyCache::in_dir(root.path(), "tool-b").get("key-1").is_none(), "a newer binary never reads an older one's entries");
         let file = std::fs::read_dir(root.path().join("tool-a")).unwrap().flatten().find(|e| e.file_name().to_string_lossy().ends_with("key-1.json")).unwrap().path();
         std::fs::write(&file, "not json").unwrap();
@@ -1099,7 +1105,7 @@ mod tests {
     fn a_new_toolchain_folder_replaces_the_folders_the_same_binary_wrote() {
         let root = tempfile::tempdir().unwrap();
         let dev = Path::new("/bin/orb-dev.bin");
-        DerivedLazyCache::open(root.path(), "build-1", dev).put("slot-1", "key-1", cached("Late"));
+        DerivedLazyCache::open(root.path(), "build-1", dev).put("slot-1", "key-1", cached("Late").as_ref());
         DerivedLazyCache::open(root.path(), "build-2", dev);
         assert!(!root.path().join("build-1").exists(), "the same binary's older folder is removed");
         assert!(root.path().join("build-2").exists());
@@ -1108,7 +1114,7 @@ mod tests {
     #[test]
     fn control_another_binarys_folder_and_an_unmarked_folder_stay() {
         let root = tempfile::tempdir().unwrap();
-        DerivedLazyCache::open(root.path(), "release-1", Path::new("/bin/orb")).put("slot-1", "key-1", cached("Late"));
+        DerivedLazyCache::open(root.path(), "release-1", Path::new("/bin/orb")).put("slot-1", "key-1", cached("Late").as_ref());
         std::fs::create_dir_all(root.path().join("unmarked")).unwrap();
         DerivedLazyCache::open(root.path(), "build-1", Path::new("/bin/orb-dev.bin"));
         assert!(root.path().join("release-1").exists(), "another binary keeps its folder");
@@ -1119,7 +1125,7 @@ mod tests {
     fn edge_reopening_the_current_toolchain_keeps_its_entries() {
         let root = tempfile::tempdir().unwrap();
         let dev = Path::new("/bin/orb-dev.bin");
-        DerivedLazyCache::open(root.path(), "build-1", dev).put("slot-1", "key-1", cached("Late"));
+        DerivedLazyCache::open(root.path(), "build-1", dev).put("slot-1", "key-1", cached("Late").as_ref());
         assert!(DerivedLazyCache::open(root.path(), "build-1", dev).get("key-1").is_some());
     }
 
@@ -1138,7 +1144,7 @@ mod tests {
     fn a_lazy_page_the_cache_holds_is_read_from_it_and_not_kept_in_the_entry() {
         let root = tempfile::tempdir().unwrap();
         let cache = std::sync::Arc::new(DerivedLazyCache::in_dir(root.path(), "tool-a"));
-        cache.put("slot-1", "key-1", cached("Late"));
+        cache.put("slot-1", "key-1", cached("Late").as_ref());
         let entry = entry_over(Some(cache), vec![page("Late", Some("key-1"))]);
         assert!(entry.lazy[0].held.is_none(), "the page's program stays on disk");
         let read = entry.lazy_program("lazy/Late.orb").unwrap().expect("the page");
@@ -1190,13 +1196,36 @@ mod tests {
     }
 
     #[test]
+    fn a_borrowed_lazy_entry_is_stored_as_the_bytes_of_the_owned_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = DerivedLazyCache::in_dir(root.path(), "tool-a");
+        let entry = cached("Late");
+        cache.put("slot-1", "key-1", entry.as_ref());
+        let stored = std::fs::read(root.path().join("tool-a/key-1.json")).unwrap();
+        assert_eq!(stored, orbital_core::def_refs::to_vec_with_defs(&entry).unwrap());
+    }
+
+    #[test]
+    fn put_program_reports_the_bytes_it_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = site_with_post(dir.path());
+        let resolved = resolve_file(&path);
+        let root = tempfile::tempdir().unwrap();
+        let cache = DerivedLazyCache::in_dir(root.path(), "tool-a");
+        let entry = ResolvedEntry { schema: resolved.schema.clone(), lazy: Vec::new(), cache: None, reads: resolved.reads.clone(), read_as_it_is: false, references: None, diagnostics: None };
+        let key = (path, "settings-a".to_string());
+        let len = cache.put_program(&key, &entry).expect("stored");
+        assert_eq!(len as u64, std::fs::metadata(root.path().join("tool-a").join(DerivedLazyCache::program_file(&key))).unwrap().len());
+    }
+
+    #[test]
     fn a_stored_program_reads_back_as_it_was_resolved_with_its_lazy_pages_and_reads() {
         let dir = tempfile::tempdir().unwrap();
         let path = site_with_post(dir.path());
         let resolved = resolve_file(&path);
         let root = tempfile::tempdir().unwrap();
         let cache = std::sync::Arc::new(DerivedLazyCache::in_dir(root.path(), "tool-a"));
-        cache.put("slot-1", "key-1", cached("Late"));
+        cache.put("slot-1", "key-1", cached("Late").as_ref());
         let entry = ResolvedEntry { schema: resolved.schema.clone(), lazy: vec![LazyPage::of(page("Late", Some("key-1")), true)], cache: None, reads: resolved.reads.clone(), read_as_it_is: false, references: None, diagnostics: None };
         let key = (path.clone(), "settings-a".to_string());
         cache.put_program(&key, &entry);
@@ -1250,7 +1279,7 @@ mod tests {
         let cache = std::sync::Arc::new(DerivedLazyCache::in_dir(cache_root, "tool-a"));
         let mut stored = cached("Late");
         stored.reads = recorded(&[&page_file]);
-        cache.put("slot-1", "key-1", stored);
+        cache.put("slot-1", "key-1", stored.as_ref());
         let schema = orbital_core::json_value::from_json_value(&serde_json::json!({ "name": "site", "orbitals": [] })).unwrap();
         let entry = ResolvedEntry::new(schema, vec![page("Late", Some("key-1"))], Some(cache as std::sync::Arc<dyn LazyResolveCache>), recorded(&[&site, &other, &page_file]));
         (site, entry)
@@ -1310,7 +1339,7 @@ mod tests {
         ] } }] }] }))
         .unwrap();
         let plain = serde_json::to_vec(&entry.resolved.schema).unwrap();
-        cache.put("slot-1", "key-1", entry);
+        cache.put("slot-1", "key-1", entry.as_ref());
         let stored = std::fs::read_to_string(root.path().join("tool-a/key-1.json")).unwrap();
         assert_eq!(stored.matches("\"sand\"").count(), 1, "{stored}");
         let back = cache.get("key-1").expect("read back");
