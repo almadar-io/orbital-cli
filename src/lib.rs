@@ -134,6 +134,9 @@ enum Commands {
     #[command(name = "__resolve", hide = true)]
     ResolveChild {
         program: PathBuf,
+        /// The asking server's toolchain key; a child with another key refuses.
+        #[arg(long)]
+        toolchain: Option<String>,
     },
 }
 
@@ -316,8 +319,8 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
             println!("{}", commands::program_host::generate_child(&options));
             Ok(())
         }
-        Some(Commands::ResolveChild { program }) => {
-            println!("{}", commands::dev::resolve_child(&program));
+        Some(Commands::ResolveChild { program, toolchain }) => {
+            println!("{}", commands::dev::resolve_child(&program, toolchain.as_deref()));
             Ok(())
         }
         None => {

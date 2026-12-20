@@ -372,6 +372,15 @@ const LAZY_TOOLCHAIN_TTL: std::time::Duration = std::time::Duration::from_secs(7
 /// The file in a toolchain folder naming the binary that wrote it.
 const LAZY_BINARY_MARK: &str = "binary";
 
+/// The key naming this binary's compiler code and language data: its lazy cache folder.
+fn toolchain_key() -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    feed(&mut hasher, "lazy-resolve", b"1");
+    feed_toolchain(&mut hasher).ok()?;
+    Some(hasher.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect())
+}
+
 impl DerivedLazyCache {
     fn in_dir(root: &Path, toolchain: &str) -> Self {
         Self { dir: root.join(toolchain) }
@@ -379,11 +388,7 @@ impl DerivedLazyCache {
 
     /// The cache of this binary and language data; `None` when they cannot be identified.
     fn for_toolchain() -> Option<Self> {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        feed(&mut hasher, "lazy-resolve", b"1");
-        feed_toolchain(&mut hasher).ok()?;
-        let toolchain: String = hasher.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
+        let toolchain = toolchain_key()?;
         let binary = std::env::current_exe().ok()?;
         Some(Self::open(&derived_dir().join("lazy"), &toolchain, &binary))
     }
@@ -643,10 +648,15 @@ fn resolved_by_child(key: &ResolvedKey, path: &Path) -> Option<std::sync::Arc<Re
     if !orbital_core::runtime::memory_release::serving() || LAZY_CACHE.is_none() {
         return None;
     }
+    if CHILD_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let exe = std::env::current_exe().ok()?;
     let out = std::process::Command::new(exe)
         .arg("__resolve")
         .arg(path)
+        .arg("--toolchain")
+        .arg(toolchain_key()?)
         .env(crate::utils::bootstrap::HANDED_OFF_ENV, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -654,16 +664,42 @@ fn resolved_by_child(key: &ResolvedKey, path: &Path) -> Option<std::sync::Arc<Re
         .output()
         .ok()?;
     let reply: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    if note_toolchain_refusal(&reply) {
+        return None;
+    }
     if reply.get("stored").and_then(serde_json::Value::as_bool) != Some(true) {
         tracing::debug!(target: "almadar:cli:resolve-cache", path = %path.display(), reply = %reply, "resolved here after the child");
         return None;
     }
-    disk_hit(key, path)
+    let hit = disk_hit(key, path);
+    if hit.is_none() {
+        let folder = LAZY_CACHE.as_ref().map(|cache| cache.dir.display().to_string()).unwrap_or_default();
+        tracing::error!(target: "almadar:cli:resolve-cache", path = %path.display(), key = ?key, folder = %folder, "the child stored the program but the cache has no entry for this key; resolving here");
+    }
+    hit
+}
+
+/// Set once a child refused for a toolchain mismatch: the server's binary was replaced, so no child is asked again.
+static CHILD_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `reply` is a toolchain refusal; the first one in this process logs the error that says to restart.
+fn note_toolchain_refusal(reply: &serde_json::Value) -> bool {
+    let refused = reply.get("toolchainMismatch").is_some();
+    if refused && !CHILD_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::error!(target: "almadar:cli:resolve-cache", reply = %reply, "orb binary replaced under a running server; restart it");
+    }
+    refused
 }
 
 /// The bootloader's internal `__resolve` entry: resolve the program at `path` the way [`resolved_file`] does and store it
 /// in the disk cache before answering `{ stored }` (or `{ error }`) on stdout.
-pub(crate) fn resolve_child(path: &Path) -> serde_json::Value {
+pub(crate) fn resolve_child(path: &Path, parent_toolchain: Option<&str>) -> serde_json::Value {
+    if let Some(parent) = parent_toolchain {
+        let child = toolchain_key();
+        if child.as_deref() != Some(parent) {
+            return serde_json::json!({ "toolchainMismatch": { "parent": parent, "child": child } });
+        }
+    }
     let (options, key) = resolve_options(path, false, false);
     match resolve_uncached(key, &options, path, true) {
         Ok(entry) => serde_json::json!({ "stored": !entry.read_as_it_is && LAZY_CACHE.is_some() }),
@@ -998,6 +1034,19 @@ mod tests {
     use super::*;
     use orbital_compiler::phases::lazy::{CachedLazy, LazyResolveCache, ResolvedLazy};
     use std::cell::Cell;
+
+    #[test]
+    fn a_toolchain_refusal_stops_every_later_child_resolve() {
+        use std::sync::atomic::Ordering;
+        let refusal = serde_json::json!({ "toolchainMismatch": { "parent": "a", "child": "b" } });
+        assert!(!note_toolchain_refusal(&serde_json::json!({ "stored": true })));
+        assert!(!CHILD_REFUSED.load(Ordering::Relaxed));
+        assert!(note_toolchain_refusal(&refusal));
+        assert!(CHILD_REFUSED.load(Ordering::Relaxed));
+        let key = (PathBuf::from("missing.orb"), String::new());
+        assert!(resolved_by_child(&key, Path::new("missing.orb")).is_none());
+        CHILD_REFUSED.store(false, Ordering::Relaxed);
+    }
 
     fn cached(orbital: &str) -> CachedLazy {
         CachedLazy {
