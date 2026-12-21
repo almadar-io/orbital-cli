@@ -39,7 +39,16 @@ pub(crate) fn parse_schema_auto(
     content: &str,
     source_path: &str,
 ) -> anyhow::Result<orbital_core::schema::OrbitalSchema> {
-    parse_schema_auto_anchored(content, source_path, None)
+    parse_schema_auto_in(content, source_path, &orbital_core::read_set::ReadRecorder::new())
+}
+
+/// [`parse_schema_auto`] noting every file a `.lolo` lowering reads on `reads`.
+pub(crate) fn parse_schema_auto_in(
+    content: &str,
+    source_path: &str,
+    reads: &orbital_core::read_set::ReadRecorder,
+) -> anyhow::Result<orbital_core::schema::OrbitalSchema> {
+    parse_schema_auto_typed_anchored(content, source_path, None, reads).map_err(|e| anyhow::anyhow!("{}", e.describe()))
 }
 
 /// [`parse_schema_auto`] with `prior` anchoring the ids a `.lolo` lowering reuses.
@@ -48,7 +57,7 @@ pub(crate) fn parse_schema_auto_anchored(
     source_path: &str,
     prior: Option<&orbital_core::schema::OrbitalSchema>,
 ) -> anyhow::Result<orbital_core::schema::OrbitalSchema> {
-    parse_schema_auto_typed_anchored(content, source_path, prior).map_err(|e| anyhow::anyhow!("{}", e.describe()))
+    parse_schema_auto_typed_anchored(content, source_path, prior, &orbital_core::read_set::ReadRecorder::new()).map_err(|e| anyhow::anyhow!("{}", e.describe()))
 }
 
 /// Typed parse-error for use by callers that want to map to structured
@@ -82,21 +91,20 @@ pub fn parse_schema_auto_typed(
     content: &str,
     source_path: &str,
 ) -> Result<orbital_core::schema::OrbitalSchema, TypedParseError> {
-    parse_schema_auto_typed_anchored(content, source_path, None)
+    parse_schema_auto_typed_anchored(content, source_path, None, &orbital_core::read_set::ReadRecorder::new())
 }
 
 fn parse_schema_auto_typed_anchored(
     content: &str,
     source_path: &str,
     prior: Option<&orbital_core::schema::OrbitalSchema>,
+    reads: &orbital_core::read_set::ReadRecorder,
 ) -> Result<orbital_core::schema::OrbitalSchema, TypedParseError> {
     use orbital_core::schema::parse_schema;
     match detect_syntax(content) {
-        InputSyntax::Lolo => match prior {
-            Some(_) => orbital_lolo::parse_and_lower_str_with_prior_at(content, prior, source_path),
-            None => orbital_lolo::parse_and_lower_str_at(content, source_path),
-        }
-        .map_err(TypedParseError::Lolo),
+        InputSyntax::Lolo => orbital_lolo::parse_and_lower_str_recorded(content, prior, source_path, reads)
+            .map(|(schema, _map)| schema)
+            .map_err(TypedParseError::Lolo),
         InputSyntax::OrbJson => {
             let translated = translate_schema_content(content);
             let mut schema = parse_schema(&translated).map_err(|e| json_parse_error(&translated, e.to_string()))?;
@@ -112,16 +120,19 @@ fn parse_schema_auto_typed_anchored(
 pub fn parse_schema_auto_typed_with_map(
     content: &str,
     source_path: &str,
-) -> Result<
-    (
-        orbital_core::schema::OrbitalSchema,
-        Option<orbital_lolo::LoloSourceMap>,
-    ),
-    TypedParseError,
-> {
+) -> Result<(orbital_core::schema::OrbitalSchema, Option<orbital_lolo::LoloSourceMap>), TypedParseError> {
+    parse_schema_auto_typed_with_map_in(content, source_path, &orbital_core::read_set::ReadRecorder::new())
+}
+
+/// [`parse_schema_auto_typed_with_map`] noting every file a `.lolo` lowering reads on `reads`.
+pub fn parse_schema_auto_typed_with_map_in(
+    content: &str,
+    source_path: &str,
+    reads: &orbital_core::read_set::ReadRecorder,
+) -> Result<(orbital_core::schema::OrbitalSchema, Option<orbital_lolo::LoloSourceMap>), TypedParseError> {
     use orbital_core::schema::parse_schema;
     match detect_syntax(content) {
-        InputSyntax::Lolo => orbital_lolo::parse_and_lower_str_with_map(content, source_path)
+        InputSyntax::Lolo => orbital_lolo::parse_and_lower_str_recorded(content, None, source_path, reads)
             .map(|(schema, map)| (schema, Some(map)))
             .map_err(TypedParseError::Lolo),
         InputSyntax::OrbJson => {

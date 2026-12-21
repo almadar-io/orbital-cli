@@ -6,7 +6,7 @@
 mod describe;
 mod index;
 
-pub(crate) use describe::{describe, describe_summary, DescribeTarget};
+pub(crate) use describe::{describe, describe_in, describe_summary, DescribeTarget};
 use index::{package_rows, BehaviorRow};
 pub(crate) use index::RowDepth;
 
@@ -63,35 +63,40 @@ static KEPT_LOADS: std::sync::Mutex<Vec<KeptLoad>> = std::sync::Mutex::new(Vec::
 
 /// `spec` through the loader, a relative specifier resolving from the program file `from`.
 pub(crate) fn resolve_from(spec: &str, from: Option<&Path>) -> anyhow::Result<Resolved> {
+    resolve_from_in(spec, from, &orbital_core::read_set::ReadRecorder::new())
+}
+
+/// [`resolve_from`] noting every file the load reads on `recorder`, one the caller already holds.
+pub(crate) fn resolve_from_in(spec: &str, from: Option<&Path>, recorder: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<Resolved> {
     let cwd = std::env::current_dir()?;
     let from = from.map(|f| cwd.join(f));
     let packages = crate::commands::program_host::discover_packages(&cwd)?;
-    resolve_kept(&KEPT_LOADS, (cwd, packages, spec.to_string(), from))
+    resolve_kept(&KEPT_LOADS, (cwd, packages, spec.to_string(), from), recorder)
 }
 
-fn resolve_kept(kept: &std::sync::Mutex<Vec<KeptLoad>>, key: LoadKey) -> anyhow::Result<Resolved> {
-    let _epoch = orbital_core::read_set::epoch();
+fn resolve_kept(kept: &std::sync::Mutex<Vec<KeptLoad>>, key: LoadKey, recorder: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<Resolved> {
+    let _epoch = recorder.epoch();
     {
         let mut loads = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(at) = loads.iter().position(|load| load.key == key && load.reads.is_current()) {
+        if let Some(at) = loads.iter().position(|load| load.key == key && recorder.is_current(&load.reads)) {
             let load = loads.remove(at);
-            load.reads.replay();
+            recorder.replay(&load.reads);
             let resolved = load.resolved.clone();
             loads.push(load);
             return Ok(resolved);
         }
     }
     let (cwd, packages, spec, from) = &key;
-    let mut loader = ExternalOrbitalLoader::new(LoaderConfig { base_path: cwd.clone(), packages: packages.clone(), ..Default::default() });
-    orbital_core::read_set::begin();
+    let mut loader = ExternalOrbitalLoader::new(LoaderConfig { base_path: cwd.clone(), packages: packages.clone(), reads: recorder.clone(), ..Default::default() });
+    recorder.begin();
     let loaded = loader.load(spec, from.as_deref(), &mut ImportChain::new()).map(|loaded| Resolved {
         package: owner_of(packages, &loaded.source_path),
         path: loaded.source_path.clone(),
         schema: loaded.schema.clone(),
     });
-    let reads = orbital_core::read_set::end();
+    let reads = recorder.end();
     let resolved = loaded.map_err(|e| anyhow::anyhow!("cannot resolve `{spec}`: {e}"))?;
-    reads.replay();
+    recorder.replay(&reads);
     let mut loads = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     loads.retain(|load| load.key != key);
     loads.push(KeptLoad { key, resolved: resolved.clone(), reads });
@@ -319,20 +324,20 @@ mod tests {
         let dir = programs(KEPT_PROGRAMS + 1);
         let kept = std::sync::Mutex::new(Vec::new());
         for i in 0..=KEPT_PROGRAMS {
-            assert_eq!(resolve_kept(&kept, key(&dir, i)).unwrap().schema.name, format!("P{i}"));
+            assert_eq!(resolve_kept(&kept, key(&dir, i), &orbital_core::read_set::ReadRecorder::new()).unwrap().schema.name, format!("P{i}"));
         }
         assert_eq!(kept.lock().unwrap().len(), KEPT_PROGRAMS);
         assert!(kept.lock().unwrap().iter().all(|load| load.key != key(&dir, 0)), "the oldest went");
-        assert_eq!(resolve_kept(&kept, key(&dir, 0)).unwrap().schema.name, "P0", "a dropped load loads again");
+        assert_eq!(resolve_kept(&kept, key(&dir, 0), &orbital_core::read_set::ReadRecorder::new()).unwrap().schema.name, "P0", "a dropped load loads again");
     }
 
     #[test]
     fn a_kept_load_whose_file_changed_is_loaded_again() {
         let dir = programs(1);
         let kept = std::sync::Mutex::new(Vec::new());
-        assert_eq!(resolve_kept(&kept, key(&dir, 0)).unwrap().schema.name, "P0");
+        assert_eq!(resolve_kept(&kept, key(&dir, 0), &orbital_core::read_set::ReadRecorder::new()).unwrap().schema.name, "P0");
         std::fs::write(dir.path().join("p0.orb"), r#"{ "name": "Changed", "orbitals": [] }"#).unwrap();
-        assert_eq!(resolve_kept(&kept, key(&dir, 0)).unwrap().schema.name, "Changed");
+        assert_eq!(resolve_kept(&kept, key(&dir, 0), &orbital_core::read_set::ReadRecorder::new()).unwrap().schema.name, "Changed");
         assert_eq!(kept.lock().unwrap().len(), 1);
     }
 
@@ -340,12 +345,12 @@ mod tests {
     fn control_an_unchanged_load_answers_from_what_was_kept() {
         let dir = programs(1);
         let kept = std::sync::Mutex::new(Vec::new());
-        resolve_kept(&kept, key(&dir, 0)).unwrap();
+        resolve_kept(&kept, key(&dir, 0), &orbital_core::read_set::ReadRecorder::new()).unwrap();
         std::fs::remove_file(dir.path().join("p0.orb")).unwrap();
-        assert!(resolve_kept(&kept, key(&dir, 0)).is_err(), "control: a removed file is a changed read");
+        assert!(resolve_kept(&kept, key(&dir, 0), &orbital_core::read_set::ReadRecorder::new()).is_err(), "control: a removed file is a changed read");
         std::fs::write(dir.path().join("p0.orb"), r#"{ "name": "P0", "orbitals": [] }"#).unwrap();
-        let first = resolve_kept(&kept, key(&dir, 0)).unwrap();
-        let again = resolve_kept(&kept, key(&dir, 0)).unwrap();
+        let first = resolve_kept(&kept, key(&dir, 0), &orbital_core::read_set::ReadRecorder::new()).unwrap();
+        let again = resolve_kept(&kept, key(&dir, 0), &orbital_core::read_set::ReadRecorder::new()).unwrap();
         assert_eq!((first.schema.name, again.schema.name), ("P0".to_string(), "P0".to_string()));
         assert_eq!(kept.lock().unwrap().len(), 1);
     }

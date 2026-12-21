@@ -141,9 +141,9 @@ enum Commands {
 }
 
 /// The loader's `.lolo` lowerer: a relative import of a `.lolo`-only sibling.
-fn lower_lolo_file(path: &std::path::Path) -> Result<orbital_core::schema::OrbitalSchema, String> {
+fn lower_lolo_file(path: &std::path::Path, reads: &orbital_core::read_set::ReadRecorder) -> Result<orbital_core::schema::OrbitalSchema, String> {
     let _span = tracing::debug_span!(target: orbital_core::logging::ns::CLI, "lower import", file = %path.display()).entered();
-    orbital_lolo::lower_file(path).map_err(|e| format!("LOLO parse error: {}", e.render_with_hint()))
+    orbital_lolo::lower_file(path, reads).map_err(|e| format!("LOLO parse error: {}", e.render_with_hint()))
 }
 
 /// A newer orb `orb update` installed into the user store, unless this run was already handed to it.
@@ -176,13 +176,14 @@ fn hand_off(newer: &std::path::Path, args: &[String]) -> anyhow::Result<()> {
 fn describe_trait_value(
     value: &serde_json::Value,
     from: Option<&std::path::Path>,
+    reads: &orbital_core::read_set::ReadRecorder,
 ) -> Result<serde_json::Value, String> {
-    reflect::describe(reflect::DescribeTarget::Value(value.clone()), from).map_err(|e| e.to_string())
+    reflect::describe_in(reflect::DescribeTarget::Value(value.clone()), from, reads).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 pub(crate) fn register_describer_for_tests() {
-    orbital_compiler::loader::register_source_lowerer(|path, _, _| lower_lolo_file(path));
+    orbital_compiler::loader::register_source_lowerer(|path, loader, _| lower_lolo_file(path, loader.reads()));
     orbital_compiler::phases::reflect::register_trait_describer(describe_trait_value);
 }
 
@@ -197,7 +198,7 @@ pub fn run() -> anyhow::Result<()> {
         declare_immutable_packages()?;
     }
     let terminal = utils::terminal::init(&log);
-    orbital_compiler::loader::register_source_lowerer(|path, _, _| lower_lolo_file(path));
+    orbital_compiler::loader::register_source_lowerer(|path, loader, _| lower_lolo_file(path, loader.reads()));
     orbital_compiler::phases::reflect::register_trait_describer(describe_trait_value);
 
     let root = tracing::info_span!(

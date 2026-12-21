@@ -274,7 +274,7 @@ impl<'a> Programs<'a> {
 fn owners_of(packages: &[BehaviorPackage]) -> anyhow::Result<HashMap<String, usize>> {
     let mut owners = HashMap::new();
     for (i, pkg) in packages.iter().enumerate() {
-        for name in index_registry_source(&pkg.registry)?.into_keys() {
+        for name in index_registry_source(&pkg.registry, &orbital_core::read_set::ReadRecorder::new())?.into_keys() {
             owners.entry(name).or_insert(i);
         }
     }
@@ -388,7 +388,7 @@ pub(crate) struct PackageRows {
 /// Every behavior `packages[pi]` ships, in path order; a behavior that does not load is skipped and listed.
 pub(crate) fn package_rows(packages: &[BehaviorPackage], pi: usize, depth: RowDepth) -> anyhow::Result<PackageRows> {
     let pkg = &packages[pi];
-    let files: Vec<IndexedFile> = indexed_files(pkg)?;
+    let files: Vec<IndexedFile> = indexed_files(pkg, &orbital_core::read_set::ReadRecorder::new())?;
     let hand_authored = match &pkg.lolo_source {
         Some(root) => hand_authored_behaviors(root).map_err(|e| anyhow::anyhow!(e))?,
         None => HashSet::new(),

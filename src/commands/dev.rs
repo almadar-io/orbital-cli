@@ -42,21 +42,27 @@ pub(crate) fn scratch_dir(prefix: &str) -> anyhow::Result<tempfile::TempDir> {
 /// Resolve a schema (Inline + Compose + Enrich) into a run-owned directory. Native hosts boot from a path; the CLI
 /// owns resolution.
 pub(crate) fn resolve_to_temp(path: &Path) -> anyhow::Result<ResolvedProgram> {
-    let schema = orbital_compiler::parse_file(path)
+    resolve_to_temp_in(path, &orbital_core::read_set::ReadRecorder::new())
+}
+
+/// [`resolve_to_temp`] noting every file the resolution reads on `reads`.
+fn resolve_to_temp_in(path: &Path, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<ResolvedProgram> {
+    let schema = orbital_compiler::phases::parse_file_with(path, reads)
         .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
-    resolve_schema_to_temp(schema, path)
+    resolve_schema_into(&std::env::temp_dir(), schema, path, reads)
 }
 
 /// [`resolve_to_temp`] for a program already parsed: `path` is where it was read from, so its relative imports resolve.
 pub(crate) fn resolve_schema_to_temp(schema: orbital_core::OrbitalSchema, path: &Path) -> anyhow::Result<ResolvedProgram> {
-    resolve_schema_into(&std::env::temp_dir(), schema, path)
+    resolve_schema_into(&std::env::temp_dir(), schema, path, &orbital_core::read_set::ReadRecorder::new())
 }
 
 /// A resolution written to disk is kept there (a command's derived cache, the caller's own files), never also held in
 /// this process's resolve cache for the rest of the run.
-fn resolve_schema_into(parent: &Path, schema: orbital_core::OrbitalSchema, path: &Path) -> anyhow::Result<ResolvedProgram> {
-    let options = orbital_compiler::CompilerOptions::from_env();
-    let (resolved, lazy) = orbital_compiler::phases::lazy::resolve_program_with_path(schema, &options, Some(path))
+fn resolve_schema_into(parent: &Path, schema: orbital_core::OrbitalSchema, path: &Path, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<ResolvedProgram> {
+    let mut options = orbital_compiler::CompilerOptions::from_env();
+    options.inline.loader_config.reads = reads.clone();
+    let (resolved, lazy, _) = orbital_compiler::phases::lazy::resolve_program_with_path(schema, &options, Some(path))
         .map_err(|e| anyhow::anyhow!("resolve {}: {e}", path.display()))?;
     let (resolved, lazy) = (&resolved, &lazy);
     let program = ResolvedProgram { dir: scratch_dir_in(parent, "orbital-dev-")? };
@@ -201,16 +207,16 @@ impl ResolvedEntry {
     /// The `uses lazy` program whose file is `file`, read from the lazy cache, when the program's own file `importer`
     /// (where its `uses lazy` lines are) and every file that page's resolution read are unchanged: one page is answered
     /// without re-checking every file the whole program read. `None` sends the caller to the full check.
-    fn current_lazy_program(&self, importer: &Path, file: &str) -> Option<orbital_core::OrbitalSchema> {
+    fn current_lazy_program(&self, importer: &Path, file: &str, reads: &orbital_core::read_set::ReadRecorder) -> Option<orbital_core::OrbitalSchema> {
         if !self.reads.path_is_current(importer) {
             return None;
         }
         let page = lazy_page_of(&self.lazy, "", file)?;
         let stored = self.cache.as_ref()?.get(page.key.as_deref()?)?;
-        if !stored.reads.is_current() {
+        if !reads.is_current(&stored.reads) {
             return None;
         }
-        stored.reads.replay();
+        reads.replay(&stored.reads);
         Some(stored.resolved.schema)
     }
 
@@ -487,9 +493,9 @@ impl DerivedLazyCache {
 
 /// The program `key` names as `cache` stored it, while every file its resolution read is unchanged; its lazy pages are
 /// read from the same cache.
-fn stored_program(cache: &std::sync::Arc<DerivedLazyCache>, key: &ResolvedKey) -> Option<ResolvedEntry> {
+fn stored_program(cache: &std::sync::Arc<DerivedLazyCache>, key: &ResolvedKey, reads: &orbital_core::read_set::ReadRecorder) -> Option<ResolvedEntry> {
     let kept = orbital_core::alloc_meter::Kept::start();
-    let stored = cache.get_program(key).filter(|stored| stored.reads.is_current())?;
+    let stored = cache.get_program(key).filter(|stored| reads.is_current(&stored.reads))?;
     let mut entry = ResolvedEntry {
         schema: stored.schema,
         lazy: stored.lazy,
@@ -518,8 +524,8 @@ fn store(
 ) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
     let read_as_it_is = schema.resolved.is_some();
     let done = orbital_compiler::phases::lazy::resolve_program_with_path(schema, options, Some(path));
-    let reads = orbital_core::read_set::end();
-    let (schema, lazy) = done.map_err(|e| anyhow::anyhow!("resolve {}: {e}", path.display()))?;
+    let reads = options.inline.loader_config.reads.end();
+    let (schema, lazy, _) = done.map_err(|e| anyhow::anyhow!("resolve {}: {e}", path.display()))?;
     let references = options.inline.session.as_ref().map(|session| ResolvedReferences::taken(session, path)).transpose()?;
     let diagnostics = options.inline.session.as_ref().map(orbital_compiler::phases::validation::report::ResolveDiagnostics::take);
     let mut entry = ResolvedEntry::new(schema, lazy, options.lazy_cache.0.clone(), reads);
@@ -564,9 +570,15 @@ pub(crate) fn resolved_file(path: &Path) -> anyhow::Result<std::sync::Arc<Resolv
 
 /// [`resolved_file`] with the program's second and later pages split off as lazy parts when `split_pages`.
 pub(crate) fn resolved_file_split(path: &Path, split_pages: bool) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
-    let _epoch = orbital_core::read_set::epoch();
-    let (options, key) = resolve_options(path, !orbital_core::runtime::memory_release::serving(), split_pages);
-    if let Some(entry) = resolved_hit(&key, path) {
+    resolved_file_in(path, split_pages, &orbital_core::read_set::ReadRecorder::new())
+}
+
+/// [`resolved_file_split`] noting every file the resolution reads on `reads`, a recorder the caller already holds.
+pub(crate) fn resolved_file_in(path: &Path, split_pages: bool, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
+    let _epoch = reads.epoch();
+    let (mut options, key) = resolve_options(path, !orbital_core::runtime::memory_release::serving(), split_pages);
+    options.inline.loader_config.reads = reads.clone();
+    if let Some(entry) = resolved_hit(&key, path, reads) {
         return Ok(entry);
     }
     let reentrant = RESOLVING_HERE.with(|here| here.borrow().contains(&key));
@@ -575,11 +587,11 @@ pub(crate) fn resolved_file_split(path: &Path, split_pages: bool) -> anyhow::Res
         std::sync::Arc::clone(gates.entry(key.clone()).or_default())
     });
     let held = gate.as_ref().map(|gate| gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-    let waited = match gate.is_some().then(|| resolved_hit(&key, path)).flatten().or_else(|| disk_hit(&key, path)) {
+    let waited = match gate.is_some().then(|| resolved_hit(&key, path, reads)).flatten().or_else(|| disk_hit(&key, path, reads)) {
         Some(entry) => Ok(entry),
         None => {
             RESOLVING_HERE.with(|here| here.borrow_mut().insert(key.clone()));
-            let resolved = match resolved_by_child(&key, path) {
+            let resolved = match resolved_by_child(&key, path, reads) {
                 Some(entry) => Ok(entry),
                 None => resolve_uncached(key.clone(), &options, path, false),
             };
@@ -598,10 +610,10 @@ pub(crate) fn resolved_file_split(path: &Path, split_pages: bool) -> anyhow::Res
 }
 
 /// The program `key` names read back from disk (see [`stored_program`]) and kept as a memory entry; its reads replay.
-fn disk_hit(key: &ResolvedKey, path: &Path) -> Option<std::sync::Arc<ResolvedEntry>> {
-    let entry = std::sync::Arc::new(stored_program(LAZY_CACHE.as_ref()?, key)?);
+fn disk_hit(key: &ResolvedKey, path: &Path, reads: &orbital_core::read_set::ReadRecorder) -> Option<std::sync::Arc<ResolvedEntry>> {
+    let entry = std::sync::Arc::new(stored_program(LAZY_CACHE.as_ref()?, key, reads)?);
     orbital_core::runtime::memory_release::release_freed_memory();
-    entry.reads.replay();
+    reads.replay(&entry.reads);
     let mut resolved = RESOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     resolved.insert(key.clone(), &entry);
     tracing::debug!(target: "almadar:cli:resolve-cache", path = %path.display(), outcome = "disk-hit", entries = resolved.len(), "resolve cache");
@@ -609,10 +621,10 @@ fn disk_hit(key: &ResolvedKey, path: &Path) -> Option<std::sync::Arc<ResolvedEnt
 }
 
 /// The cached entry for `key` while every file its resolution read is unchanged; a hit replays those reads.
-fn resolved_hit(key: &ResolvedKey, path: &Path) -> Option<std::sync::Arc<ResolvedEntry>> {
+fn resolved_hit(key: &ResolvedKey, path: &Path, reads: &orbital_core::read_set::ReadRecorder) -> Option<std::sync::Arc<ResolvedEntry>> {
     let mut resolved = RESOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = resolved.get(key).filter(|entry| entry.reads.is_current())?;
-    entry.reads.replay();
+    let entry = resolved.get(key).filter(|entry| reads.is_current(&entry.reads))?;
+    reads.replay(&entry.reads);
     tracing::debug!(target: "almadar:cli:resolve-cache", path = %path.display(), outcome = "hit", entries = resolved.len(), "resolve cache");
     Some(entry)
 }
@@ -627,19 +639,20 @@ thread_local! {
 fn resolve_uncached(key: ResolvedKey, options: &orbital_compiler::CompilerOptions, path: &Path, store_now: bool) -> anyhow::Result<std::sync::Arc<ResolvedEntry>> {
     #[cfg(test)]
     RESOLVES_FROM_SOURCE.with(|n| n.set(n.get() + 1));
-    let _epoch = orbital_core::read_set::epoch();
+    let reads = &options.inline.loader_config.reads;
+    let _epoch = reads.epoch();
     let kept = orbital_core::alloc_meter::Kept::start();
-    orbital_core::read_set::begin();
-    let parsed = orbital_core::read_set::read_to_string(path)
+    reads.begin();
+    let parsed = reads.read_to_string(path)
         .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path.display(), e))
         .and_then(|content| {
-            tracing::info_span!(target: orbital_core::logging::ns::CLI, "parse").in_scope(|| crate::utils::parse_schema_auto(&content, &path.display().to_string()))
+            tracing::info_span!(target: orbital_core::logging::ns::CLI, "parse").in_scope(|| crate::utils::parse_schema_auto_in(&content, &path.display().to_string(), reads))
                 .map_err(|e| anyhow::anyhow!("Failed to parse {}: {}", path.display(), e))
         });
     let schema = match parsed {
         Ok(schema) => schema,
         Err(e) => {
-            orbital_core::read_set::end();
+            reads.end();
             return Err(e);
         }
     };
@@ -649,7 +662,7 @@ fn resolve_uncached(key: ResolvedKey, options: &orbital_compiler::CompilerOption
 /// A server resolves a program it has not stored in a child copy of this orb, which stores it before it exits, and
 /// reads the stored program back: the resolve's heap ends with the child instead of staying fragmented in the server
 /// (P-049). `None` (resolve here) outside a server, without a disk cache, or when the child stored nothing.
-fn resolved_by_child(key: &ResolvedKey, path: &Path) -> Option<std::sync::Arc<ResolvedEntry>> {
+fn resolved_by_child(key: &ResolvedKey, path: &Path, reads: &orbital_core::read_set::ReadRecorder) -> Option<std::sync::Arc<ResolvedEntry>> {
     if !orbital_core::runtime::memory_release::serving() || LAZY_CACHE.is_none() {
         return None;
     }
@@ -676,7 +689,7 @@ fn resolved_by_child(key: &ResolvedKey, path: &Path) -> Option<std::sync::Arc<Re
         tracing::debug!(target: "almadar:cli:resolve-cache", path = %path.display(), reply = %reply, "resolved here after the child");
         return None;
     }
-    let hit = disk_hit(key, path);
+    let hit = disk_hit(key, path, reads);
     if hit.is_none() {
         let folder = LAZY_CACHE.as_ref().map(|cache| cache.dir.display().to_string()).unwrap_or_default();
         tracing::error!(target: "almadar:cli:resolve-cache", path = %path.display(), key = ?key, folder = %folder, "the child stored the program but the cache has no entry for this key; resolving here");
@@ -769,8 +782,9 @@ pub(crate) fn resolved_file_with_references(path: &Path) -> anyhow::Result<std::
 /// behaviors (validation joins them into one program) or read as it is, or one held without what its resolution reported.
 pub(crate) fn held_resolution(
     path: &Path,
+    reads: &orbital_core::read_set::ReadRecorder,
 ) -> Option<(orbital_core::OrbitalSchema, orbital_compiler::phases::validation::report::ResolveDiagnostics, orbital_core::read_set::ReadSet)> {
-    let entry = resolved_file(path).ok()?;
+    let entry = resolved_file_in(path, false, reads).ok()?;
     if entry.read_as_it_is || entry.has_lazy() {
         return None;
     }
@@ -793,11 +807,12 @@ pub(crate) fn resolved_with_lazy(path: &Path) -> anyhow::Result<(std::sync::Arc<
 
 /// The `uses lazy` program of the program at `path` whose file is `file`; `Ok(None)` when it has none with that file.
 pub(crate) fn resolved_lazy_page(path: &Path, file: &str, split_pages: bool) -> anyhow::Result<Option<orbital_core::OrbitalSchema>> {
-    let _epoch = orbital_core::read_set::epoch();
-    if let Some(page) = held_entry(path, split_pages).and_then(|entry| entry.current_lazy_program(path, file)) {
+    let reads = orbital_core::read_set::ReadRecorder::new();
+    let _epoch = reads.epoch();
+    if let Some(page) = held_entry(path, split_pages).and_then(|entry| entry.current_lazy_program(path, file, &reads)) {
         return Ok(Some(page));
     }
-    match resolved_file_split(path, split_pages)?.lazy_program(file) {
+    match resolved_file_in(path, split_pages, &reads)?.lazy_program(file) {
         Ok(page) => Ok(page),
         Err(_) => Ok(resolved_file_again(path, split_pages)?.lazy_program(file)?),
     }
@@ -806,13 +821,15 @@ pub(crate) fn resolved_lazy_page(path: &Path, file: &str, split_pages: bool) -> 
 /// [`resolve_to_temp`] for a command program: one std ships is resolved once per state of the files its resolution
 /// read and cached under the derived-data directory; any other program resolves as usual.
 pub(crate) fn resolve_command_to_temp(path: &Path) -> anyhow::Result<ResolvedProgram> {
+    let reads = orbital_core::read_set::ReadRecorder::new();
     match std_command_key(path)? {
         Some((stem, key)) => cached_resolve(
             &derived_dir().join("programs"),
             &std::env::temp_dir(),
             &stem,
             &key,
-            || resolve_to_temp(path),
+            &reads,
+            |reads| resolve_to_temp_in(path, reads),
         ),
         None => resolve_to_temp(path),
     }
@@ -929,20 +946,21 @@ fn cached_resolve(
     parent: &Path,
     stem: &str,
     key: &str,
-    build: impl FnOnce() -> anyhow::Result<ResolvedProgram>,
+    reads: &orbital_core::read_set::ReadRecorder,
+    build: impl FnOnce(&orbital_core::read_set::ReadRecorder) -> anyhow::Result<ResolvedProgram>,
 ) -> anyhow::Result<ResolvedProgram> {
-    let _epoch = orbital_core::read_set::epoch();
+    let _epoch = reads.epoch();
     let entry = cache.join(format!("{stem}-{key}"));
     if entry.join("program.orb").is_file() {
         let _read = entry_lock(cache, stem, key, false)?;
-        if let Some(program) = cached_entry(&entry, parent, stem)? {
+        if let Some(program) = cached_entry(&entry, parent, stem, reads)? {
             return Ok(program);
         }
     }
-    orbital_core::read_set::begin();
-    let built = build();
-    let reads = orbital_core::read_set::end();
-    reads.replay();
+    reads.begin();
+    let built = build(reads);
+    let built_reads = reads.end();
+    reads.replay(&built_reads);
     let program = built?;
     std::fs::create_dir_all(cache)?;
     let staging = tempfile::Builder::new()
@@ -950,7 +968,7 @@ fn cached_resolve(
         .suffix(".tmp")
         .tempdir_in(cache)?;
     copy_tree(program.dir.path(), staging.path())?;
-    std::fs::write(staging.path().join(READS_FILE), serde_json::to_vec(&reads)?)?;
+    std::fs::write(staging.path().join(READS_FILE), serde_json::to_vec(&built_reads)?)?;
     let staged = staging.keep();
     let _write = entry_lock(cache, stem, key, true)?;
     if entry.exists() {
@@ -964,7 +982,7 @@ fn cached_resolve(
     if std::fs::rename(&staged, &entry).is_err() {
         let _ = std::fs::remove_dir_all(&staged);
     }
-    tracing::debug!(target: "almadar:cli:resolve-cache", stem, outcome = "disk-miss", reads = reads.paths().count(), "command cache");
+    tracing::debug!(target: "almadar:cli:resolve-cache", stem, outcome = "disk-miss", reads = built_reads.paths().count(), "command cache");
     for old in std::fs::read_dir(cache)?.flatten() {
         let name = old.file_name().to_string_lossy().into_owned();
         let other_key = |n: &str| n.rsplit_once('-').is_some_and(|(s, k)| s == stem && k != key);
@@ -980,15 +998,15 @@ fn cached_resolve(
 
 /// The entry at `entry` copied to a fresh run-owned directory under `parent` while every file its resolution read is as
 /// it was read; `None` when there is no entry, it is stale, or another run replaced it while this one read it.
-fn cached_entry(entry: &Path, parent: &Path, stem: &str) -> anyhow::Result<Option<ResolvedProgram>> {
+fn cached_entry(entry: &Path, parent: &Path, stem: &str, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<Option<ResolvedProgram>> {
     let vanished = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let raw = match std::fs::read(entry.join(READS_FILE)) {
         Ok(raw) => raw,
         Err(e) if vanished(&e) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let reads: orbital_core::read_set::ReadSet = orbital_core::json_value::from_json_slice(&raw)?;
-    if !reads.is_current() {
+    let stored: orbital_core::read_set::ReadSet = orbital_core::json_value::from_json_slice(&raw)?;
+    if !reads.is_current(&stored) {
         tracing::debug!(target: "almadar:cli:resolve-cache", stem, outcome = "disk-stale", "command cache");
         return Ok(None);
     }
@@ -1002,7 +1020,7 @@ fn cached_entry(entry: &Path, parent: &Path, stem: &str) -> anyhow::Result<Optio
         }
         Err(e) => return Err(e.into()),
     }
-    reads.replay();
+    reads.replay(&stored);
     tracing::debug!(target: "almadar:cli:resolve-cache", stem, outcome = "disk-hit", "command cache");
     Ok(Some(program))
 }
@@ -1051,7 +1069,7 @@ mod tests {
         assert!(note_toolchain_refusal(&refusal));
         assert!(CHILD_REFUSED.load(Ordering::Relaxed));
         let key = (PathBuf::from("missing.orb"), String::new());
-        assert!(resolved_by_child(&key, Path::new("missing.orb")).is_none());
+        assert!(resolved_by_child(&key, Path::new("missing.orb"), &orbital_core::read_set::ReadRecorder::new()).is_none());
         CHILD_REFUSED.store(false, Ordering::Relaxed);
     }
 
@@ -1180,7 +1198,7 @@ mod tests {
         let cache = std::sync::Arc::new(DerivedLazyCache::in_dir(root.path(), "tool-a"));
         let key = (path.clone(), "settings-a".to_string());
         cache.put_program(&key, &resolve_file(&path));
-        assert_eq!(reference_aliases(&stored_program(&cache, &key).expect("stored")), ["Why"]);
+        assert_eq!(reference_aliases(&stored_program(&cache, &key, &orbital_core::read_set::ReadRecorder::new()).expect("stored")), ["Why"]);
     }
 
     #[test]
@@ -1193,7 +1211,7 @@ mod tests {
         let resolved = resolve_file(&path);
         let bare = ResolvedEntry { schema: resolved.schema.clone(), lazy: Vec::new(), cache: None, reads: resolved.reads.clone(), read_as_it_is: false, references: None, diagnostics: None, held: 0 };
         cache.put_program(&key, &bare);
-        assert!(stored_program(&cache, &key).expect("stored").references().is_none());
+        assert!(stored_program(&cache, &key, &orbital_core::read_set::ReadRecorder::new()).expect("stored").references().is_none());
     }
 
     #[test]
@@ -1230,11 +1248,11 @@ mod tests {
         let entry = ResolvedEntry { schema: resolved.schema.clone(), lazy: vec![LazyPage::of(page("Late", Some("key-1")), true)], cache: None, reads: resolved.reads.clone(), read_as_it_is: false, references: None, diagnostics: None, held: 0 };
         let key = (path.clone(), "settings-a".to_string());
         cache.put_program(&key, &entry);
-        let back = stored_program(&cache, &key).expect("stored, and every file it read is unchanged");
+        let back = stored_program(&cache, &key, &orbital_core::read_set::ReadRecorder::new()).expect("stored, and every file it read is unchanged");
         assert_eq!(serde_json::to_value(back.schema()).unwrap(), serde_json::to_value(entry.schema()).unwrap());
         assert!(back.reads.paths().any(|f| f.ends_with("post.orb")), "its reads come back with it");
         assert_eq!(back.lazy_program("lazy/Late.orb").unwrap().map(|p| p.name), Some("Late".to_string()), "its lazy pages read from the same cache");
-        assert!(stored_program(&cache, &(path, "settings-b".to_string())).is_none(), "control: other compiler settings are another program");
+        assert!(stored_program(&cache, &(path, "settings-b".to_string()), &orbital_core::read_set::ReadRecorder::new()).is_none(), "control: other compiler settings are another program");
     }
 
     #[test]
@@ -1247,7 +1265,7 @@ mod tests {
         let key = (path.clone(), "settings-a".to_string());
         cache.put_program(&key, &resolved);
         std::fs::write(dir.path().join("post.orb"), POST.replace("PostState", "PostStateRenamed")).unwrap();
-        assert!(stored_program(&cache, &key).is_none(), "an import changed, so the program resolves again");
+        assert!(stored_program(&cache, &key, &orbital_core::read_set::ReadRecorder::new()).is_none(), "an import changed, so the program resolves again");
     }
 
     #[test]
@@ -1260,15 +1278,16 @@ mod tests {
         cache.put_program(&key, &resolve_file(&key.0));
         let file = std::fs::read_dir(root.path().join("tool-a")).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("program-")).unwrap().path();
         std::fs::write(&file, "not json").unwrap();
-        assert!(stored_program(&cache, &key).is_none(), "a corrupt program is resolved again, never trusted");
+        assert!(stored_program(&cache, &key, &orbital_core::read_set::ReadRecorder::new()).is_none(), "a corrupt program is resolved again, never trusted");
     }
 
     fn recorded(files: &[&Path]) -> orbital_core::read_set::ReadSet {
-        orbital_core::read_set::begin();
+        let recorder = orbital_core::read_set::ReadRecorder::new();
+        recorder.begin();
         for file in files {
-            orbital_core::read_set::read_to_string(file).unwrap();
+            recorder.read_to_string(file).unwrap();
         }
-        orbital_core::read_set::end()
+        recorder.end()
     }
 
     /// A site importing one lazy page: the site read `site.lolo` and `other.lolo`, the page read `page.lolo`.
@@ -1291,8 +1310,8 @@ mod tests {
         let (dir, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (site, entry) = site_over_one_page(dir.path(), root.path());
         std::fs::write(dir.path().join("other.lolo"), "changed").unwrap();
-        assert!(!entry.reads.is_current(), "the site as a whole is stale");
-        let page = entry.current_lazy_program(&site, "lazy/Late.orb").expect("the page's own files and the site's file are unchanged");
+        assert!(!orbital_core::read_set::ReadRecorder::new().is_current(&entry.reads), "the site as a whole is stale");
+        let page = entry.current_lazy_program(&site, "lazy/Late.orb", &orbital_core::read_set::ReadRecorder::new()).expect("the page's own files and the site's file are unchanged");
         assert_eq!(page.name, "Late");
     }
 
@@ -1301,7 +1320,7 @@ mod tests {
         let (dir, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (site, entry) = site_over_one_page(dir.path(), root.path());
         std::fs::write(dir.path().join("page.lolo"), "changed").unwrap();
-        assert!(entry.current_lazy_program(&site, "lazy/Late.orb").is_none());
+        assert!(entry.current_lazy_program(&site, "lazy/Late.orb", &orbital_core::read_set::ReadRecorder::new()).is_none());
     }
 
     #[test]
@@ -1309,8 +1328,8 @@ mod tests {
         let (dir, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (site, entry) = site_over_one_page(dir.path(), root.path());
         std::fs::write(&site, "changed: it may no longer import the page, or import it otherwise").unwrap();
-        assert!(entry.current_lazy_program(&site, "lazy/Late.orb").is_none());
-        assert!(entry.current_lazy_program(&dir.path().join("elsewhere.lolo"), "lazy/Late.orb").is_none(), "a site file the entry never read");
+        assert!(entry.current_lazy_program(&site, "lazy/Late.orb", &orbital_core::read_set::ReadRecorder::new()).is_none());
+        assert!(entry.current_lazy_program(&dir.path().join("elsewhere.lolo"), "lazy/Late.orb", &orbital_core::read_set::ReadRecorder::new()).is_none(), "a site file the entry never read");
     }
 
     #[test]
@@ -1400,9 +1419,10 @@ mod tests {
         let cache = std::sync::Arc::new(DerivedLazyCache::in_dir(root.path(), "tool-a"));
         let key = (root.path().join("large.lolo"), String::new());
         cache.put_program(&key, &ResolvedEntry::new(schema, Vec::new(), None, orbital_core::read_set::ReadSet::default()));
+        let reads = orbital_core::read_set::ReadRecorder::new();
         orbital_core::alloc_meter::set_metering(true);
         let before = orbital_core::alloc_meter::thread_held().live;
-        let back = stored_program(&cache, &key).expect("stored");
+        let back = stored_program(&cache, &key, &reads).expect("stored");
         let held = orbital_core::alloc_meter::thread_held().live - before;
         orbital_core::alloc_meter::set_metering(false);
         let mut walk = orbital_core::held::HeldBytes::default();
@@ -1477,8 +1497,8 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let calls = Cell::new(0);
-        let first = cached_resolve(cache.path(), work.path(), "p", "k1", || built(work.path(), &calls, "A")).unwrap();
-        let second = cached_resolve(cache.path(), work.path(), "p", "k1", || built(work.path(), &calls, "B")).unwrap();
+        let first = cached_resolve(cache.path(), work.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |_| built(work.path(), &calls, "A")).unwrap();
+        let second = cached_resolve(cache.path(), work.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |_| built(work.path(), &calls, "B")).unwrap();
         assert_eq!(calls.get(), 1);
         assert_eq!(std::fs::read_to_string(second.path()).unwrap(), "A");
         assert_ne!(first.path().parent(), second.path().parent(), "a hit answers its own directory");
@@ -1490,9 +1510,9 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let calls = Cell::new(0);
-        cached_resolve(cache.path(), work.path(), "p", "k1", || built(work.path(), &calls, "A")).unwrap();
-        cached_resolve(cache.path(), work.path(), "q", "k1", || built(work.path(), &calls, "Q")).unwrap();
-        let out = cached_resolve(cache.path(), work.path(), "p", "k2", || built(work.path(), &calls, "B")).unwrap();
+        cached_resolve(cache.path(), work.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |_| built(work.path(), &calls, "A")).unwrap();
+        cached_resolve(cache.path(), work.path(), "q", "k1", &orbital_core::read_set::ReadRecorder::new(), |_| built(work.path(), &calls, "Q")).unwrap();
+        let out = cached_resolve(cache.path(), work.path(), "p", "k2", &orbital_core::read_set::ReadRecorder::new(), |_| built(work.path(), &calls, "B")).unwrap();
         assert_eq!(calls.get(), 3);
         assert_eq!(std::fs::read_to_string(out.path()).unwrap(), "B");
         let mut entries: Vec<String> = std::fs::read_dir(cache.path()).unwrap().flatten()
@@ -1508,7 +1528,7 @@ mod tests {
         std::fs::create_dir_all(cache.path().join("p-k1.99.tmp")).unwrap();
         std::fs::write(cache.path().join("p-k1.99.tmp/program.orb"), "PARTIAL").unwrap();
         let calls = Cell::new(0);
-        let out = cached_resolve(cache.path(), work.path(), "p", "k1", || built(work.path(), &calls, "A")).unwrap();
+        let out = cached_resolve(cache.path(), work.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |_| built(work.path(), &calls, "A")).unwrap();
         assert_eq!(calls.get(), 1);
         assert_eq!(std::fs::read_to_string(out.path()).unwrap(), "A");
     }
@@ -1516,13 +1536,13 @@ mod tests {
     #[test]
     fn a_failed_build_stores_nothing() {
         let cache = tempfile::tempdir().unwrap();
-        let err = cached_resolve(cache.path(), cache.path(), "p", "k1", || anyhow::bail!("resolve failed"));
+        let err = cached_resolve(cache.path(), cache.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |_| anyhow::bail!("resolve failed"));
         assert!(err.is_err());
         assert_eq!(std::fs::read_dir(cache.path()).map(|d| d.count()).unwrap_or(0), 0);
     }
 
-    fn built_reading(parent: &Path, calls: &Cell<u32>, dep: &Path) -> anyhow::Result<ResolvedProgram> {
-        let text = orbital_core::read_set::read_to_string(dep)?;
+    fn built_reading(parent: &Path, calls: &Cell<u32>, dep: &Path, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<ResolvedProgram> {
+        let text = reads.read_to_string(dep)?;
         built(parent, calls, &text)
     }
 
@@ -1535,7 +1555,7 @@ mod tests {
         std::fs::write(&dep, "one").unwrap();
         std::fs::write(&other, "x").unwrap();
         let calls = Cell::new(0);
-        let run = || cached_resolve(cache.path(), work.path(), "p", "k1", || built_reading(work.path(), &calls, &dep)).unwrap();
+        let run = || cached_resolve(cache.path(), work.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |reads| built_reading(work.path(), &calls, &dep, reads)).unwrap();
         run();
         std::fs::write(&other, "y").unwrap();
         assert_eq!(std::fs::read_to_string(run().path()).unwrap(), "one", "control: a file the build never read changed");
@@ -1558,16 +1578,16 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let calls = Cell::new(0);
-        cached_resolve(cache.path(), work.path(), "p", "k1", || built(work.path(), &calls, "A")).unwrap();
+        cached_resolve(cache.path(), work.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |_| built(work.path(), &calls, "A")).unwrap();
         let entry = cache.path().join("p-k1");
         std::fs::remove_file(entry.join(READS_FILE)).unwrap();
-        let out = cached_resolve(cache.path(), work.path(), "p", "k1", || built(work.path(), &calls, "B")).unwrap();
+        let out = cached_resolve(cache.path(), work.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |_| built(work.path(), &calls, "B")).unwrap();
         assert_eq!(calls.get(), 2);
         assert_eq!(std::fs::read_to_string(out.path()).unwrap(), "B");
         std::fs::remove_file(cache.path().join("p-k1/program.orb")).unwrap();
-        let again = cached_resolve(cache.path(), work.path(), "p", "k1", || built(work.path(), &calls, "C")).unwrap();
+        let again = cached_resolve(cache.path(), work.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |_| built(work.path(), &calls, "C")).unwrap();
         assert_eq!((calls.get(), std::fs::read_to_string(again.path()).unwrap()), (3, "C".to_string()));
-        let hit = cached_resolve(cache.path(), work.path(), "p", "k1", || built(work.path(), &calls, "D")).unwrap();
+        let hit = cached_resolve(cache.path(), work.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |_| built(work.path(), &calls, "D")).unwrap();
         assert_eq!((calls.get(), std::fs::read_to_string(hit.path()).unwrap()), (3, "C".to_string()), "control: a whole entry hits");
     }
 
@@ -1579,14 +1599,14 @@ mod tests {
         let dep = src.path().join("dep.lolo");
         std::fs::write(&dep, "one").unwrap();
         let calls = Cell::new(0);
-        cached_resolve(cache.path(), work.path(), "p", "k1", || built_reading(work.path(), &calls, &dep)).unwrap();
+        cached_resolve(cache.path(), work.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |reads| built_reading(work.path(), &calls, &dep, reads)).unwrap();
         std::fs::write(&dep, "two").unwrap();
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let (cache, work, dep) = (cache.path().to_path_buf(), work.path().to_path_buf(), dep.clone());
                 std::thread::spawn(move || {
                     let calls = Cell::new(0);
-                    let program = cached_resolve(&cache, &work, "p", "k1", || built_reading(&work, &calls, &dep)).unwrap();
+                    let program = cached_resolve(&cache, &work, "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |reads| built_reading(&work, &calls, &dep, reads)).unwrap();
                     std::fs::read_to_string(program.path()).unwrap()
                 })
             })
@@ -1605,10 +1625,11 @@ mod tests {
         let dep = src.path().join("dep.lolo");
         std::fs::write(&dep, "one").unwrap();
         let calls = Cell::new(0);
-        cached_resolve(cache.path(), work.path(), "p", "k1", || built_reading(work.path(), &calls, &dep)).unwrap();
-        orbital_core::read_set::begin();
-        cached_resolve(cache.path(), work.path(), "p", "k1", || built_reading(work.path(), &calls, &dep)).unwrap();
-        let outer = orbital_core::read_set::end();
+        cached_resolve(cache.path(), work.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |reads| built_reading(work.path(), &calls, &dep, reads)).unwrap();
+        let recorder = orbital_core::read_set::ReadRecorder::new();
+        recorder.begin();
+        cached_resolve(cache.path(), work.path(), "p", "k1", &recorder, |reads| built_reading(work.path(), &calls, &dep, reads)).unwrap();
+        let outer = recorder.end();
         assert_eq!(calls.get(), 1);
         assert!(outer.paths().any(|p| p == &dep));
     }
@@ -1624,9 +1645,9 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let calls = Cell::new(0);
-        cached_resolve(cache.path(), work.path(), &live, "k1", || built(work.path(), &calls, "L")).unwrap();
-        cached_resolve(cache.path(), work.path(), &scratch, "k2", || built(work.path(), &calls, "S")).unwrap();
-        let again = cached_resolve(cache.path(), work.path(), &live, "k1", || built(work.path(), &calls, "X")).unwrap();
+        cached_resolve(cache.path(), work.path(), &live, "k1", &orbital_core::read_set::ReadRecorder::new(), |_| built(work.path(), &calls, "L")).unwrap();
+        cached_resolve(cache.path(), work.path(), &scratch, "k2", &orbital_core::read_set::ReadRecorder::new(), |_| built(work.path(), &calls, "S")).unwrap();
+        let again = cached_resolve(cache.path(), work.path(), &live, "k1", &orbital_core::read_set::ReadRecorder::new(), |_| built(work.path(), &calls, "X")).unwrap();
         assert_eq!(calls.get(), 2);
         assert_eq!(std::fs::read_to_string(again.path()).unwrap(), "L");
     }
@@ -1698,9 +1719,9 @@ mod tests {
         cache.put_program(&key, &resolved);
         std::fs::write(dir.path().join("post.orb"), POST).unwrap();
         std::fs::write(&path, SITE).unwrap();
-        assert!(stored_program(&cache, &key).is_some(), "the same sources under new stamps are the same program");
+        assert!(stored_program(&cache, &key, &orbital_core::read_set::ReadRecorder::new()).is_some(), "the same sources under new stamps are the same program");
         std::fs::write(dir.path().join("post.orb"), POST.replace("PostState", "PostStateRenamed")).unwrap();
-        assert!(stored_program(&cache, &key).is_none(), "control: changed content is not");
+        assert!(stored_program(&cache, &key, &orbital_core::read_set::ReadRecorder::new()).is_none(), "control: changed content is not");
     }
 
     #[test]
@@ -1871,7 +1892,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = program_file(src.path(), "solo");
         let schema = orbital_compiler::parse_file(&path).unwrap();
-        let resolved = resolve_schema_into(tmp.path(), schema, &path).unwrap();
+        let resolved = resolve_schema_into(tmp.path(), schema, &path, &orbital_core::read_set::ReadRecorder::new()).unwrap();
         assert!(resolved.path().is_file(), "control: the program is on disk while the run holds it");
         let held = entries(tmp.path());
         assert_eq!(held.len(), 1);
@@ -1885,8 +1906,8 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let calls = Cell::new(0);
-        let miss = cached_resolve(cache.path(), tmp.path(), "p", "k1", || built(tmp.path(), &calls, "A")).unwrap();
-        let hit = cached_resolve(cache.path(), tmp.path(), "p", "k1", || built(tmp.path(), &calls, "B")).unwrap();
+        let miss = cached_resolve(cache.path(), tmp.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |_| built(tmp.path(), &calls, "A")).unwrap();
+        let hit = cached_resolve(cache.path(), tmp.path(), "p", "k1", &orbital_core::read_set::ReadRecorder::new(), |_| built(tmp.path(), &calls, "B")).unwrap();
         assert_eq!(calls.get(), 1);
         assert!(hit.dir.path().file_name().unwrap().to_string_lossy().starts_with("orbital-cmd-"));
         assert_eq!(entries(tmp.path()).len(), 2, "control: both runs hold their directory");
@@ -1902,7 +1923,7 @@ mod tests {
         let path = program_file(src.path(), "ok");
         let schema = orbital_compiler::parse_file(&path).unwrap();
         let missing = tmp.path().join("no-such-parent");
-        assert!(resolve_schema_into(&missing, schema, &path).is_err());
+        assert!(resolve_schema_into(&missing, schema, &path, &orbital_core::read_set::ReadRecorder::new()).is_err());
         assert!(entries(tmp.path()).is_empty());
     }
 
@@ -1917,7 +1938,7 @@ mod tests {
                 let parent = tmp.path().to_path_buf();
                 std::thread::spawn(move || {
                     let schema = orbital_compiler::parse_file(&path).unwrap();
-                    let resolved = resolve_schema_into(&parent, schema, &path).unwrap();
+                    let resolved = resolve_schema_into(&parent, schema, &path, &orbital_core::read_set::ReadRecorder::new()).unwrap();
                     let text = std::fs::read_to_string(resolved.path()).unwrap();
                     (name, text, resolved)
                 })

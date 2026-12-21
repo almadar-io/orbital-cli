@@ -148,7 +148,7 @@ impl PrintRequest {
         crate::utils::require_language_data()?;
         let schema = crate::utils::parse_schema_auto(source, source_path)?;
         let digest = manifest::sha256_hex(orbital_lolo::program::canonical_orb_json(&schema)?.as_bytes());
-        let (resolved, _) = orbital_compiler::phases::lazy::resolve_program_with_path(
+        let (resolved, _, _) = orbital_compiler::phases::lazy::resolve_program_with_path(
             schema,
             &orbital_compiler::CompilerOptions::from_env(),
             Some(Path::new(source_path)),
@@ -196,7 +196,7 @@ impl PrintRequest {
         let module = orbital_compiler::phases::compile_schema(schema, &compiler_options).map_err(|e| anyhow::anyhow!("Schema compilation failed: {e}"))?;
         let options = orbital_compiler::GenerateOptions { compiler: compiler_options, ..Default::default() };
         let program_path = Path::new(source_path);
-        let (resolved, _) = orbital_compiler::phases::lazy::resolve_program_with_path(
+        let (resolved, _, _) = orbital_compiler::phases::lazy::resolve_program_with_path(
             unresolved,
             &orbital_compiler::CompilerOptions::from_env(),
             Some(program_path),
@@ -657,6 +657,10 @@ fn effect_placements_value(schemas: &[&orbital_core::OrbitalSchema], programs: &
             _ => None,
         })
     }));
+    let residence = schemas
+        .iter()
+        .try_fold(residence, |residence, schema| residence.with_metadata_operator_sites(schema.metadata.as_ref().and_then(|metadata| metadata.operator_sites.as_ref())))
+        .map_err(anyhow::Error::msg)?;
     let mut placed = std::collections::BTreeMap::new();
     for program in programs {
         placed.extend(effect_placements(program, &residence).map_err(anyhow::Error::msg)?);
@@ -687,7 +691,7 @@ pub(crate) fn resolved_program(path: &Path) -> anyhow::Result<(orbital_core::Orb
             }
             Ok((child.orb_ref, child.schema))
         })
-        .collect::<Result<_, orbital_core::schema::instantiate::InstantiateError>>()?;
+        .collect::<Result<_, orbital_compiler::phases::await_render::AwaitRenderError>>()?;
     Ok((program, lazy))
 }
 
@@ -1527,6 +1531,7 @@ fn resolve_parsed_with_lazy(
 ) -> anyhow::Result<(orbital_core::OrbitalSchema, Vec<orbital_compiler::phases::lazy::ResolvedLazy>)> {
     use orbital_compiler::{phases::lazy::resolve_program_with_path, CompilerOptions};
     resolve_program_with_path(schema, &CompilerOptions::from_env(), Some(path))
+        .map(|(schema, lazy, _)| (schema, lazy))
         .map_err(|e| anyhow::anyhow!("Failed to resolve {}: {}", path.display(), e))
 }
 
@@ -1577,7 +1582,7 @@ fn replay_catalogs(
         if let Some(metadata) = resolved.metadata.as_mut() {
             metadata.message_sources = sources.as_ref().map(|all| all.iter().filter(|(_, dir)| (dir.as_str() == ".") == own).map(|(n, d)| (n.clone(), d.clone())).collect());
         }
-        orbital_compiler::phases::messages::merged_catalogs(resolved, at.parent().unwrap_or(Path::new(".")))
+        orbital_compiler::phases::messages::merged_catalogs(resolved, at.parent().unwrap_or(Path::new(".")), &orbital_core::read_set::ReadRecorder::new())
             .map_err(|e| anyhow::anyhow!("the catalogs beside {}: {e}", at.display()))
     };
     let mut merged = part(resolved, false, path)?;
@@ -1671,7 +1676,6 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
     if cost && kernel.cost_meter().is_none() {
         tracing::warn!(target: orbital_core::logging::ns::CLI, "program/step: cost was asked but this orb counts no allocations (no counting allocator), so no step carries a cost");
     }
-    let _cost = cost.then(|| orbital_core::runtime::RuntimeKernel::cost_scope());
     play_steps(kernel, &clock, &credentials, &answers, &defs, steps, live, keep_states, entity_after, &mut |trait_name, fire, payload, settle_ms, session| match &live_host {
         Some((host, _files)) => {
             let orbital_core::step_replay::StepFire::Event(event) = fire else {
@@ -1683,7 +1687,7 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool
             let completions = host.take_completions();
             played.and_then(|dispatched| orbital_core::step_replay::with_completions(dispatched, completions))
         }
-        None => replay_dispatch(kernel, &credentials, &answers, trait_name, fire, payload, session),
+        None => replay_dispatch(kernel, &credentials, &answers, trait_name, fire, payload, session, cost),
     })
     .map_err(|refusal| anyhow::anyhow!(refusal.error))
 }
@@ -3005,7 +3009,7 @@ orbital NoteOrbital {
 
     #[test]
     fn read_keeps_a_record_literals_author_key_order() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let probe = r#"app order-probe [ version: "1.0.0" ]
 orbital O {
   entity E [runtime] {
@@ -3031,7 +3035,7 @@ orbital O {
 
     #[test]
     fn read_lowers_text_to_the_program_emit_orb_prints_and_print_writes_it_back() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let host = ProgramHost;
         let program = host
             .run("program/read", &[Value::String(NOTE.to_string().into())])
@@ -3068,7 +3072,7 @@ orbital O {
 
     #[test]
     fn read_with_resolve_answers_what_orb_resolve_prints() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("note.lolo");
         std::fs::write(&file, NOTE).unwrap();
@@ -3084,7 +3088,7 @@ orbital O {
     // P-058 owner ruling 2026-12-01: the lint index reads each trait's owner class and the delivery edges from the kernel.
     #[test]
     fn read_with_resolve_and_owners_answers_the_kernels_owners_fact_without_running_the_program() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("owners.lolo");
         std::fs::write(&file, OWNERS).unwrap();
@@ -3103,7 +3107,7 @@ orbital O {
     // S-W1 (G-CROSS-959): the client-oracle lint reads the gate's own origin table through the lint input's door.
     #[test]
     fn read_with_resolve_and_origin_answers_the_kernels_client_origin_table() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("origin.lolo");
         let input = "emits {\n      ASK -> external { }\n    }\n    listens {\n      GO -> input { }\n    }\n  }";
@@ -3124,7 +3128,7 @@ orbital O {
     // G-CROSS-805: the host-ask lint reads the hosts fact through the lint input's door.
     #[test]
     fn read_with_resolve_and_hosts_answers_the_programs_hosts_fact() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let read = |file: &std::path::Path, extra: serde_json::Value| {
             let mut options = serde_json::json!({ "resolve": true, "text": false, "path": file.display().to_string() });
@@ -3157,7 +3161,7 @@ orbital O {
     // G-CROSS-1139: a page that lists a trait of an orbital whose route pages an `omit {}` removed keeps that trait in the client program.
     #[test]
     fn client_dropped_is_empty_when_a_page_lists_a_trait_of_an_omitted_orbital() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("b.lolo"), CLIENT_DROPPED_B).unwrap();
         let read = |omit: bool, file: &str| {
@@ -3176,7 +3180,7 @@ orbital O {
 
     #[test]
     fn client_dropped_is_empty_when_the_orbital_keeps_a_route_page() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("b.lolo"), CLIENT_DROPPED_B).unwrap();
         let path = dir.path().join("a.lolo");
@@ -3190,7 +3194,7 @@ orbital O {
     // G-CROSS-709: the os-grants lint reads each guest a program names with `(behavior/ref ...)` and the grants it lacks.
     #[test]
     fn read_with_resolve_and_guests_answers_each_named_guest_with_its_grants_the_opener_lacks() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join("guests")).unwrap();
         let guest = "app guest-shop [\n  version: \"1.0.0\",\n  env: [\"GUEST_ONLY_NAME\", \"SHARED_NAME\"]\n]\n\norbital Shop {\n  entity Cart [runtime] {\n    id : string!\n  }\n  trait View -> Cart {\n    initial: idle\n    state idle {\n      INIT -> idle\n    }\n  }\n  page \"/\" as Home -> View\n}\n";
@@ -3223,7 +3227,7 @@ orbital O {
     // G-CROSS-1096: a runtime deploy names the releases its new host program would refuse, by the check program/open makes.
     #[test]
     fn read_with_guest_paths_answers_each_named_program_with_the_grants_the_opener_lacks() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let release = |name: &str, env: &str| {
             let file = dir.path().join(format!("{name}.lolo"));
@@ -3275,7 +3279,7 @@ orbital O {
     // K2 (EXEC-LOAD-3): the corpus count reads the kernel's check at load through the door the lint input already uses.
     #[test]
     fn read_with_resolve_and_load_check_answers_the_kernels_findings_without_registering() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("checked.lolo");
         std::fs::write(&file, OWNERS.replacen("id : string!\n  }", "id : string!\n    seenAt : instant! = 0\n  }", 1)).unwrap();
@@ -3295,7 +3299,7 @@ orbital O {
 
     #[test]
     fn read_with_resolve_and_owners_answers_the_owners_fact_of_a_program_with_a_load_finding() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("flawed.lolo");
         std::fs::write(&file, OWNERS.replacen("id : string!\n  }", "id : string!\n    seenAt : instant! = 0\n  }", 1)).unwrap();
@@ -3310,7 +3314,7 @@ orbital O {
 
     #[test]
     fn read_with_resolve_says_whether_the_source_was_already_resolved() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("note.lolo");
         std::fs::write(&source, NOTE.replacen("app note-pad [", "app note-pad [\n  locales: [en, ar],", 1)).unwrap();
@@ -3337,7 +3341,7 @@ orbital O {
 
     #[test]
     fn read_with_resolve_names_where_the_program_lives() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("note.lolo");
         std::fs::write(&source, NOTE.replacen("app note-pad [", "app note-pad [\n  locales: [en, ar],", 1)).unwrap();
@@ -3380,7 +3384,7 @@ orbital O {
 
     #[test]
     fn read_with_resolve_without_text_and_with_output_answers_no_text() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("note.lolo");
         std::fs::write(&source, NOTE.replacen("app note-pad [", "app note-pad [\n  locales: [en, ar],", 1)).unwrap();
@@ -3411,7 +3415,7 @@ orbital O {
 
     #[test]
     fn control_read_with_resolve_without_text_and_output_answers_program_and_lazy_only() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("note.lolo");
         std::fs::write(&source, NOTE).unwrap();
@@ -3425,7 +3429,7 @@ orbital O {
     /// G-ORBITAL-CLI-012: a resolve answer is linked, so two uses of one atom reach a reader as two named traits.
     #[test]
     fn g_orbital_cli_012_read_with_resolve_answers_every_trait_of_a_shared_atom_with_its_name() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("upstream.orb"),
@@ -3460,7 +3464,7 @@ orbital O {
 
     #[test]
     fn describe_lists_every_trait_of_a_shared_atom() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::Builder::new().prefix(".describe-shared-").tempdir_in(".").expect("tempdir under the describe root");
         std::fs::write(
             dir.path().join("upstream.orb"),
@@ -3488,7 +3492,7 @@ orbital O {
 
     #[test]
     fn read_with_resolve_answers_where_the_kernel_places_a_server_call_elsewhere() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("note.lolo");
         std::fs::write(&source, NOTE.replace(r#"(set @entity.text "hello")"#, "(set @entity.text \"hello\")\n        (program/self { mounted: true } { emit: { success: INIT } })")).unwrap();
@@ -3515,7 +3519,7 @@ orbital O {
 
     #[test]
     fn control_read_with_resolve_answers_no_placement_for_a_program_with_only_its_registry_sites() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("note.lolo");
         std::fs::write(&source, NOTE).unwrap();
@@ -3526,7 +3530,7 @@ orbital O {
 
     #[test]
     fn control_read_with_resolve_refuses_a_resolved_orb_of_another_type_contract() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("note.lolo");
         std::fs::write(&source, NOTE).unwrap();
@@ -3541,7 +3545,7 @@ orbital O {
 
     #[test]
     fn read_with_resolve_in_memory_names_no_program_path() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("note.lolo");
         std::fs::write(&source, NOTE).unwrap();
@@ -3552,7 +3556,7 @@ orbital O {
 
     #[test]
     fn read_with_resolve_answers_a_resolved_orb_as_it_is() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("note.lolo");
         std::fs::write(&source, NOTE).unwrap();
@@ -3570,7 +3574,7 @@ orbital O {
 
     #[test]
     fn the_resolved_value_is_the_printed_resolve_read_back() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("note.lolo");
         std::fs::write(&source, NOTE).unwrap();
@@ -3587,7 +3591,7 @@ orbital O {
 
     #[test]
     fn read_with_resolve_and_no_text_answers_a_program_with_locales() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("note.lolo");
         std::fs::write(&file, NOTE.replacen("app note-pad [", "app note-pad [\n  locales: [en, ar],", 1)).unwrap();
@@ -3606,7 +3610,7 @@ orbital O {
 
     /// A program with (`lazy`) or without one `uses lazy` child page, written in `dir`: its path.
     fn program_with_lazy_child(dir: &Path, lazy: bool) -> std::path::PathBuf {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         std::fs::write(dir.join("child.lolo"), "app child [ version: \"1.0.0\" ]\norbital ChildOrbital {\n  entity Note [runtime] {\n    id : string!\n  }\n  trait ChildView -> Note {\n    initial: a\n    state a {\n      INIT -> a\n        (render-ui main { type: \"typography\", content: \"child\" })\n    }\n  }\n  page \"/child\" as ChildPage -> ChildView\n}\n").unwrap();
         let head = if lazy { "uses lazy Child from \"./child\"\n" } else { "" };
         let tail = if lazy { "orbital Kid = Child.orbitals.ChildOrbital {\n}\n" } else { "" };
@@ -3672,7 +3676,7 @@ orbital O {
         let source = std::env::var("P086_SOURCE").unwrap_or_else(|_| "app/organisms/std-accounting-rasm.lolo".to_string());
         let path = root.join("packages/almadar-behaviors/behaviors/lolo").join(&source);
         let slug = format!("almadar-behaviors/{}", path.file_stem().and_then(|s| s.to_str()).expect("stem"));
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let old = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(&root).expect("cd root");
         let split = std::env::var("P086_WHOLE").is_err();
@@ -3703,7 +3707,7 @@ orbital O {
 
     #[test]
     fn the_typed_resolved_program_is_the_resolved_value_read_as_a_schema() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("awaiting.orb");
         std::fs::write(&source, AWAITING).unwrap();
@@ -3728,7 +3732,7 @@ orbital O {
 
     #[test]
     fn the_typed_resolved_program_carries_each_lazy_child_under_the_file_its_lazy_page_names() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("child.lolo"), "app child [ version: \"1.0.0\" ]\norbital ChildOrbital {\n  entity Note [runtime] {\n    id : string!\n  }\n  trait ChildView -> Note {\n    initial: a\n    state a {\n      INIT -> a\n        (render-ui main { type: \"typography\", content: \"child\" })\n    }\n  }\n  page \"/child\" as ChildPage -> ChildView\n}\n").unwrap();
         let main = |lazy: bool| {
@@ -3752,7 +3756,7 @@ orbital O {
 
     #[test]
     fn read_with_resolve_and_no_text_answers_each_lazy_child_by_its_orbital() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("child.lolo"), "app child [ version: \"1.0.0\" ]\norbital ChildOrbital {\n  entity Note [runtime] {\n    id : string!\n  }\n  trait ChildView -> Note {\n    initial: a\n    state a {\n      INIT -> a\n        (render-ui main { type: \"typography\", content: \"child\" })\n    }\n  }\n  page \"/child\" as ChildPage -> ChildView\n}\n").unwrap();
         let main = |lazy: bool| {
@@ -4071,7 +4075,7 @@ orbital O {
     // static grant check alike: a grant no call uses is unused on both, one used behind a knob-gated guard is used on both.
     #[test]
     fn os_grants_cold_and_stored_program_agree() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("dead-guard.lolo");
         std::fs::write(&file, DEAD_GUARD_GRANT).unwrap();
@@ -4133,7 +4137,7 @@ orbital O {
     // statically false guard is unused in the final pass on each.
     #[test]
     fn os_grants_cold_chain_matches_warm() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("dead-guard.lolo");
         std::fs::write(&file, DEAD_GUARD_GRANT).unwrap();
@@ -4159,7 +4163,7 @@ orbital O {
     // G-ORB-704: the grant check reads the program whole, so a grant only a `uses lazy` orbital's call uses is used.
     #[test]
     fn os_grants_count_a_lazy_orbitals_calls_as_the_programs() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let child = "app child [ version: \"1.0.0\" ]\norbital KidOrbital {\n  entity KidRow [runtime] {\n    id : string!\n  }\n  trait KidRead -> KidRow [server] {\n    initial: idle\n    state idle {\n      INIT -> idle\n        (os/getenv \"LAZY_VAR\" { emit: { success: GOT, failure: FAILED } })\n      GOT -> idle\n      FAILED -> idle\n    }\n    emits {\n      GOT { value : { value : string }! }\n      FAILED { error : string }\n    }\n    listens {\n      GOT { value : { value : string }! }\n      FAILED { error : string }\n    }\n  }\n  page \"/kid\" as KidPage -> KidRead\n}\n";
         let parent = "app main [ version: \"1.0.0\", env: [\"LAZY_VAR\"] ]\nuses lazy Child from \"./child\"\norbital MainOrbital {\n  entity Item [runtime] {\n    id : string!\n  }\n  trait MainView -> Item {\n    initial: a\n    state a {\n      INIT -> a\n        (render-ui main { type: typography, content: \"main\" })\n    }\n  }\n  page \"/\" as Home -> MainView\n}\norbital Kid = Child.orbitals.KidOrbital {\n}\n";
@@ -4266,7 +4270,7 @@ orbital O {
 
     #[test]
     fn print_with_a_target_answers_what_orb_emit_prints_and_each_target_differs() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("note.lolo");
         std::fs::write(&file, NOTE).unwrap();
@@ -4283,7 +4287,7 @@ orbital O {
 
     #[test]
     fn print_with_a_target_and_output_writes_the_file_and_prints_nothing() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("note.lolo");
         std::fs::write(&file, NOTE).unwrap();
@@ -4349,7 +4353,7 @@ orbital O {
 
     #[test]
     fn read_with_stamp_answers_what_orb_stamp_prints_and_writes_output_when_given() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let orb = dir.path().join("note.orb");
         std::fs::write(&orb, orb_text(NOTE, "note.lolo")).unwrap();
@@ -4676,7 +4680,7 @@ orbital O {
 
     #[test]
     fn step_with_a_raw_report_is_what_orb_execute_steps_prints() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let source = NOTE.to_string();
         let program = ProgramHost.run("program/read", &[Value::String(source.into())]).expect("reads");
         let steps = serde_json::json!([{ "trait": "NoteView", "event": "INIT" }]);
@@ -4692,7 +4696,7 @@ orbital O {
 
     #[test]
     fn step_cost_must_be_a_boolean_and_without_a_counting_allocator_no_step_carries_a_cost() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let program = ProgramHost.run("program/read", &[Value::String(NOTE.to_string().into())]).expect("reads");
         let steps = from_json(serde_json::json!([{ "trait": "NoteView", "event": "INIT" }])).unwrap();
         let refused = ProgramHost
@@ -4738,7 +4742,7 @@ orbital O {
 
     #[test]
     fn resolve_with_expects_answers_what_orb_behaviors_expects_prints() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let orb = dir.path().join("note.orb");
         let program = ProgramHost.run("program/read", &[Value::String(NOTE.to_string().into())]).expect("reads");
@@ -4760,7 +4764,7 @@ orbital O {
 
     #[test]
     fn validate_with_a_report_answers_what_orb_validate_json_prints() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("note.lolo");
         std::fs::write(&file, NOTE).unwrap();
@@ -4773,7 +4777,7 @@ orbital O {
 
     #[test]
     fn validate_with_findings_positions_each_lint_finding_like_a_compiler_finding() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("note.lolo");
         std::fs::write(&file, NOTE).unwrap();
@@ -4804,7 +4808,7 @@ orbital O {
 
     #[test]
     fn a_finding_carries_its_structured_entity_and_field_into_the_report() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("note.lolo");
         std::fs::write(&file, NOTE).unwrap();
@@ -4989,7 +4993,7 @@ orbital O {
 
     #[test]
     fn validate_reports_the_validators_findings_and_a_bad_name_before_any_run() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let host = ProgramHost;
         let program = host
             .run("program/read", &[Value::String(NOTE.to_string().into())])
@@ -5018,7 +5022,7 @@ orbital O {
     /// loader reads nothing else, and the full answer carries every trait's config, knobs and expectations).
     #[test]
     fn a_summary_describe_lists_the_traits_and_app_knobs_and_nothing_per_trait() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let value = from_json(serde_json::json!({ "behavior": "almadar-std/std-retry" })).unwrap();
         let full = json(&ProgramHost.run("behavior/describe", &[value.clone()]).expect("describe"));
         let options = from_json(serde_json::json!({ "detail": "summary" })).unwrap();
@@ -5042,7 +5046,7 @@ orbital O {
 
     #[test]
     fn the_behavior_ops_answer_what_the_behaviors_commands_print() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let host = ProgramHost;
         let value = from_json(serde_json::json!({ "behavior": "almadar-std/std-retry" })).unwrap();
         let source = json(
@@ -5070,7 +5074,7 @@ orbital O {
 
     #[test]
     fn a_resolved_behavior_carries_the_client_metadata_a_browser_kernel_registers_it_with() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let value = from_json(serde_json::json!({ "behavior": "almadar-std/std-retry" })).unwrap();
         let resolved = json(&ProgramHost.run("behavior/resolve", &[value]).expect("resolve"));
         let metadata = &resolved["_metadata"];
@@ -5094,7 +5098,7 @@ orbital O {
 
     #[test]
     fn source_with_the_file_option_answers_the_path_and_file_text_as_read_behavior_does() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let value = from_json(serde_json::json!({ "behavior": "almadar-std/std-retry" })).unwrap();
         let file = from_json(serde_json::json!({ "file": true })).unwrap();
         let answered =
@@ -5127,7 +5131,7 @@ orbital O {
 
     #[test]
     fn describe_answers_a_trait_without_vectors_whatever_the_options() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let value = from_json(serde_json::json!({ "behavior": "almadar-std/std-retry", "trait": "Retry" })).unwrap();
         let plain = json(&ProgramHost.run("behavior/describe", &[value.clone()]).expect("describe"));
         let knobs = plain["knobs"].as_array().unwrap();
@@ -5140,7 +5144,7 @@ orbital O {
 
     #[test]
     fn catalog_lists_rows_with_no_vectors() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let scope = from_json(serde_json::json!({ "paths": ["almadar-std/ml/organisms"] })).unwrap();
         let bare = json(&ProgramHost::catalog(Some(&scope), None).expect("catalog"));
         let entries = bare.as_array().unwrap();
@@ -5175,7 +5179,7 @@ orbital O {
 
     #[test]
     fn a_listing_without_traits_reads_the_same_rows_from_headers_as_from_programs() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let scope = from_json(serde_json::json!({ "paths": ["almadar-std/ml/organisms", "almadar-std/dev/atoms"] })).unwrap();
         let header = json(&ProgramHost::catalog(Some(&scope), Some(&from_json(serde_json::json!({ "traits": false })).unwrap())).unwrap());
         let program = json(&ProgramHost::catalog(Some(&scope), None).unwrap());
@@ -5306,7 +5310,7 @@ orbital O {
 
     #[test]
     fn program_compose_keeps_the_lazy_programs_its_programs_carry() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let host = ProgramHost;
         let late = serde_json::json!({ "name": "Late", "orbitals": [] });
         let compose = |programs: Vec<serde_json::Value>| {
@@ -5334,7 +5338,7 @@ orbital O {
 
     #[test]
     fn program_compose_keeps_the_lazy_source_its_program_names() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let host = ProgramHost;
         let compose = |sources: Vec<Option<&str>>| {
             let list = sources
@@ -5359,7 +5363,7 @@ orbital O {
 
     #[test]
     fn program_compose_assembles_an_orbital_value_into_an_app_carrying_its_hooks() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let host = ProgramHost;
         let program = from_json(serde_json::json!({ "name": "Drop", "orbitals": [{ "behavior": "almadar-std/std-file-drop", "orbital": "FileDropOrbital" }] })).unwrap();
         let options =
@@ -5412,7 +5416,7 @@ orbital O {
 
     #[test]
     fn eval_writes_a_valid_program_into_the_project_and_refuses_an_invalid_one() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let host = ProgramHost;
         let program = json(
             &host
@@ -5509,8 +5513,8 @@ orbital PairOrbital {
 
     #[test]
     fn a_step_replay_delivers_between_the_browser_run_traits_of_a_route_page() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| {
-            crate::lower_lolo_file(path)
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| {
+            crate::lower_lolo_file(path, loader.reads())
         });
         let host = ProgramHost;
         let program = host
@@ -5548,7 +5552,7 @@ orbital PairOrbital {
 
     #[test]
     fn step_accepts_a_tick_in_place_of_an_event_and_refuses_both_or_neither() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let host = ProgramHost;
         let program = host.run("program/read", &[Value::String(NOTE.to_string().into())]).unwrap();
         let refused = |request: serde_json::Value| {
@@ -5564,7 +5568,7 @@ orbital PairOrbital {
 
     #[test]
     fn step_plays_a_transition_and_dependencies_list_what_the_program_imports() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let host = ProgramHost;
         let program = host
             .run("program/read", &[Value::String(NOTE.to_string().into())])

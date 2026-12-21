@@ -36,7 +36,7 @@ pub(crate) fn loaded(source: &str, options: &Value) -> Result<Value, SubstrateFa
         })?;
     let schema = orbital_lolo::parse_and_lower_str_at(source, path)
         .map_err(|e| failure(format!("program/read loaded: {}", e.render_with_hint())))?;
-    orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+    orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
     let mut compiler = orbital_compiler::CompilerOptions::from_env();
     let session = InlineSession::default();
     compiler.inline.session = Some(session.clone());
@@ -75,13 +75,13 @@ pub(crate) fn inspect(source: &str, options: &Value) -> Result<Value, SubstrateF
     let anchors_only = options.get("anchors").and_then(Value::as_bool) == Some(true);
     let (schema, map) = orbital_lolo::parse_and_lower_str_with_map(source, path)
         .map_err(|e| failure(format!("program/read inspect: {}", e.render_with_hint())))?;
-    orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+    orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
     let mut compiler = orbital_compiler::CompilerOptions::from_env();
     let session = InlineSession::default();
     compiler.inline.session = Some(session.clone());
     let original = schema.clone();
     let authored_program = original.clone();
-    let (mut program, mut lazy) = orbital_compiler::phases::lazy::resolve_program_with_path(
+    let (mut program, mut lazy, _) = orbital_compiler::phases::lazy::resolve_program_with_path(
         schema,
         &compiler,
         Some(Path::new(path)),

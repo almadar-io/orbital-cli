@@ -11,10 +11,10 @@ pub(crate) mod terminal;
 pub(crate) mod validation;
 
 pub(crate) use detect::{
-    detect_syntax, parse_schema_auto, parse_schema_auto_anchored,
+    detect_syntax, parse_schema_auto, parse_schema_auto_anchored, parse_schema_auto_in,
     typed_parse_error_to_json, InputSyntax,
 };
-pub use detect::{parse_schema_auto_typed, parse_schema_auto_typed_with_map, TypedParseError};
+pub use detect::{parse_schema_auto_typed, parse_schema_auto_typed_with_map, parse_schema_auto_typed_with_map_in, TypedParseError};
 pub(crate) use i18n::{detect_language, translate_schema_content};
 pub(crate) use patterns::{
     load_extra_patterns, load_project_patterns, load_services_registry,

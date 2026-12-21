@@ -222,7 +222,7 @@ fn cli_programs(cwd: &Path, user_store: &Path) -> anyhow::Result<CliPrograms> {
         unusable: Vec::new(),
     };
     for package in &packages {
-        let files = orbital_core::behavior_index::indexed_files(package)
+        let files = orbital_core::behavior_index::indexed_files(package, &orbital_core::read_set::ReadRecorder::new())
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         for file in files.iter().filter(|file| file.topic() == "cli") {
             let Some(path) =
@@ -596,8 +596,8 @@ orbital EchoOrbital {
 "#;
 
     fn project(name: &str, topic: &str) -> (PathBuf, PathBuf) {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| {
-            crate::lower_lolo_file(path)
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| {
+            crate::lower_lolo_file(path, loader.reads())
         });
         let root =
             std::env::temp_dir().join(format!("orb-program-command-{name}-{}", std::process::id()));
@@ -1256,8 +1256,8 @@ orbital ListenerOrbital {
 "#;
 
     fn run_fixture(name: &str, source: &str) -> PathBuf {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| {
-            crate::lower_lolo_file(path)
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| {
+            crate::lower_lolo_file(path, loader.reads())
         });
         let dir = std::env::temp_dir().join(format!("orb-run-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

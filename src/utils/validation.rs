@@ -135,7 +135,7 @@ fn language_data_finding() -> Option<Finding> {
 type Parsed = (String, orbital_core::schema::OrbitalSchema, Option<orbital_lolo::LoloSourceMap>);
 
 /// The file at `path` read and parsed, or the report that refuses it (with the lint's `program_findings` beside a parse error).
-fn parsed(path: &std::path::Path, program_findings: &[ProgramFinding]) -> Result<Parsed, Report> {
+fn parsed(path: &std::path::Path, program_findings: &[ProgramFinding], reads: &orbital_core::read_set::ReadRecorder) -> Result<Parsed, Report> {
     let content = std::fs::read_to_string(path).map_err(|e| {
         Report::refused(Finding {
             code: "FILE_READ_ERROR".to_string(),
@@ -143,7 +143,7 @@ fn parsed(path: &std::path::Path, program_findings: &[ProgramFinding]) -> Result
             ..Finding::default()
         })
     })?;
-    match super::parse_schema_auto_typed_with_map(&content, &path.display().to_string()) {
+    match super::parse_schema_auto_typed_with_map_in(&content, &path.display().to_string(), reads) {
         Ok((schema, source_map)) => Ok((content, schema, source_map)),
         Err(e) => {
             let mut report = Report {
@@ -187,14 +187,16 @@ fn prepared_key(path: &std::path::Path, patterns_path: Option<&std::path::Path>,
 /// The program at `path` validated up to the lint's findings; `None` when it does not get that far (unread, unparsed,
 /// refused), which the full report answers itself.
 fn prepare(path: &std::path::Path, patterns_path: Option<&std::path::Path>, services_path: Option<&std::path::Path>) -> Option<std::sync::Arc<Prepared>> {
-    let _epoch = orbital_core::read_set::epoch();
-    orbital_core::read_set::begin();
-    orbital_core::read_set::note(path);
+    let reads = orbital_core::read_set::ReadRecorder::new();
+    let _epoch = reads.epoch();
+    reads.begin();
+    reads.note(path);
     let prepared = (|| {
         let extra_patterns = load_extra_patterns(path, patterns_path);
         let service_registry = load_services_registry(services_path).ok()?;
-        let options = orbital_compiler::CompilerOptions::from_env();
-        let (content, schema, source_map) = parsed(path, &[]).ok()?;
+        let mut options = orbital_compiler::CompilerOptions::from_env();
+        options.inline.loader_config.reads = reads.clone();
+        let (content, schema, source_map) = parsed(path, &[], &reads).ok()?;
         let language = match detect_language(&content) {
             Some(lang) if lang != "en" => orbital_compiler::SchemaLanguage::NonLatin(lang),
             _ => orbital_compiler::SchemaLanguage::English,
@@ -210,9 +212,9 @@ fn prepare(path: &std::path::Path, patterns_path: Option<&std::path::Path>, serv
             service_registry,
             program_findings: &[],
         };
-        let parts = match crate::commands::dev::held_resolution(path) {
-            Some((program, diagnostics, reads)) => {
-                reads.replay();
+        let parts = match crate::commands::dev::held_resolution(path, &reads) {
+            Some((program, diagnostics, held_reads)) => {
+                reads.replay(&held_reads);
                 prepare_held(input, HeldResolution { program, diagnostics: &diagnostics }, &options)
             }
             None => prepare_parsed(input, &options),
@@ -220,7 +222,7 @@ fn prepare(path: &std::path::Path, patterns_path: Option<&std::path::Path>, serv
         .ok()?;
         Some((content, source_map, parts))
     })();
-    let reads = orbital_core::read_set::end();
+    let reads = reads.end();
     prepared.map(|(content, source_map, parts)| std::sync::Arc::new(Prepared { content, source_map, parts, reads }))
 }
 
@@ -243,7 +245,6 @@ pub(crate) fn prepared_validation_report(
     services_path: Option<&std::path::Path>,
     deny_warnings: bool,
 ) -> anyhow::Result<ValidationJsonOutput> {
-    let _epoch = orbital_core::read_set::epoch();
     if language_data_finding().is_some() || orbital_compiler::phases::validation::report::discovery_refusal(&orbital_compiler::CompilerOptions::from_env()).is_some() {
         return validation_report(path, patterns_path, services_path, deny_warnings, &[]);
     }
@@ -285,21 +286,23 @@ fn findings_report_reading(
     program_findings: &[ProgramFinding],
     resolution: Resolution,
 ) -> anyhow::Result<Report> {
-    let _epoch = orbital_core::read_set::epoch();
+    let reads = orbital_core::read_set::ReadRecorder::new();
+    let _epoch = reads.epoch();
     if let Some(refused) = language_data_finding() {
         return Ok(Report::refused(refused));
     }
     let extra_patterns = load_extra_patterns(path, patterns_path);
     let service_registry = load_services_registry(services_path)?;
-    let options = orbital_compiler::CompilerOptions::from_env();
+    let mut options = orbital_compiler::CompilerOptions::from_env();
+    options.inline.loader_config.reads = reads.clone();
     if let Some(refused) = orbital_compiler::phases::validation::report::discovery_refusal(&options) {
         return Ok(Report::refused(refused));
     }
     let held = PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&prepared_key(path, patterns_path, services_path));
-    if let Some(prepared) = held.and_then(|cell| cell.get_or_init(|| None).clone()).filter(|prepared| prepared.reads.is_current()) {
+    if let Some(prepared) = held.and_then(|cell| cell.get_or_init(|| None).clone()).filter(|prepared| reads.is_current(&prepared.reads)) {
         return Ok(prepared_report(&prepared, program_findings));
     }
-    let (content, schema, source_map) = match parsed(path, program_findings) {
+    let (content, schema, source_map) = match parsed(path, program_findings, &reads) {
         Ok(parsed) => parsed,
         Err(refused) => return Ok(refused),
     };
@@ -318,7 +321,7 @@ fn findings_report_reading(
         service_registry,
         program_findings,
     };
-    let held = (resolution == Resolution::Held).then(|| crate::commands::dev::held_resolution(path)).flatten();
+    let held = (resolution == Resolution::Held).then(|| crate::commands::dev::held_resolution(path, &reads)).flatten();
     let mut report = match held {
         Some((program, diagnostics, _)) => validate_held(input, HeldResolution { program, diagnostics: &diagnostics }, &options),
         None => validate_parsed(input, &options),
@@ -334,7 +337,7 @@ fn findings_report_reading(
 pub(crate) fn catalog_validation_report(path: &std::path::Path, deny_warnings: bool) -> anyhow::Result<ValidationJsonOutput> {
     let report = match language_data_finding() {
         Some(refused) => Report::refused(refused),
-        None => match parsed(path, &[]) {
+        None => match parsed(path, &[], &orbital_core::read_set::ReadRecorder::new()) {
             Ok((_, schema, _)) => orbital_compiler::phases::validation::report::catalog_report(&schema, path),
             Err(refused) => refused,
         },
@@ -428,7 +431,7 @@ mod tests {
 
     #[test]
     fn validating_a_program_the_lint_already_read_inlines_it_no_second_time() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let (_dir, file) = program_beside_std("composed-entity-knob-set.lolo");
         let (read, inlines) = counting_inlines(|| crate::commands::dev::resolved_file(&file).map(|_| ()));
         read.expect("the lint reads the program");
@@ -441,7 +444,7 @@ mod tests {
 
     #[test]
     fn a_reused_resolution_reports_what_a_second_one_reports() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let codes = |r: &Report| (format!("{:?}", r.errors), format!("{:?}", r.warnings));
         for fixture in ["compile-invalid.lolo", "emit-null-literal.lolo", "composed-entity-knob-set.lolo", "composed-entity-knob-unset.lolo"] {
             let (_dir, file) = program_beside_std(fixture);
@@ -456,7 +459,7 @@ mod tests {
 
     #[test]
     fn a_composed_trait_whose_entity_knob_names_no_entity_of_the_program_is_one_error() {
-        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
         let fixture = |name: &str| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
         let report = validation_report(&fixture("composed-entity-knob-unset.lolo"), None, None, false, &[]).expect("report");
         let errors = report.errors.expect("errors");

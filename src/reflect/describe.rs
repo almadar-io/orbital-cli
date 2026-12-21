@@ -1,7 +1,7 @@
 //! A behavior, orbital or trait described from its resolved program: knobs, events, entity, traits, pages and
 //! expectations. The knob vectors a description may carry are attached by std, never here.
 
-use super::{behavior_part, resolve_from, Resolved, TRAITS_SEGMENT};
+use super::{behavior_part, resolve_from_in, Resolved, TRAITS_SEGMENT};
 use orbital_compiler::phases::validation::config_type::{orbital_event_names, trait_event_names};
 use orbital_core::collections::IndexMap;
 use orbital_core::schema::{ConfigField, EntityRef, FieldDefinition, FieldType, OrbitalSchema, PageRef, TraitDefinition, TraitReference};
@@ -307,8 +307,8 @@ fn declared_config(config: Option<&IndexMap<String, ConfigField>>) -> DeclaredCo
 /// A behavior as the runtime runs it: lazy behaviors split, every import and composed trait inlined.
 /// The behavior resolved through the process's one resolve cache, the entry `behavior/resolve` answers from: a
 /// describe after a resolve of the same file resolves nothing again.
-fn resolved_program(r: &Resolved, spec: &str) -> anyhow::Result<std::sync::Arc<crate::commands::dev::ResolvedEntry>> {
-    crate::commands::dev::resolved_file(&r.path).map_err(|e| anyhow::anyhow!("cannot resolve `{spec}`: {e}"))
+fn resolved_program(r: &Resolved, spec: &str, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<std::sync::Arc<crate::commands::dev::ResolvedEntry>> {
+    crate::commands::dev::resolved_file_in(&r.path, false, reads).map_err(|e| anyhow::anyhow!("cannot resolve `{spec}`: {e}"))
 }
 
 fn linked_program(entry: &crate::commands::dev::ResolvedEntry) -> anyhow::Result<OrbitalSchema> {
@@ -362,9 +362,9 @@ fn canonical_name(resolved: &Resolved, fallback: &str) -> String {
     }
 }
 
-fn describe_behavior(behavior: &str, only_orbital: Option<&str>) -> anyhow::Result<BehaviorDescription> {
-    let resolved = resolve_from(behavior, None)?;
-    let entry = resolved_program(&resolved, behavior)?;
+fn describe_behavior(behavior: &str, only_orbital: Option<&str>, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<BehaviorDescription> {
+    let resolved = resolve_from_in(behavior, None, reads)?;
+    let entry = resolved_program(&resolved, behavior, reads)?;
     let linked = linked_program(&entry)?;
     let program = &linked;
     let canonical = canonical_name(&resolved, behavior);
@@ -474,8 +474,9 @@ pub(crate) fn describe_summary(spec: &str) -> anyhow::Result<Value> {
         Some(i) => (spec[..i].to_string(), Some(spec[i + ORBITALS_SEGMENT.len()..].to_string())),
         None => (spec.to_string(), None),
     };
-    let resolved = resolve_from(&behavior, None)?;
-    let entry = resolved_program(&resolved, &behavior)?;
+    let reads = orbital_core::read_set::ReadRecorder::new();
+    let resolved = resolve_from_in(&behavior, None, &reads)?;
+    let entry = resolved_program(&resolved, &behavior, &reads)?;
     let linked = linked_program(&entry)?;
     let program = &linked;
     let canonical = canonical_name(&resolved, &behavior);
@@ -540,9 +541,9 @@ fn authored_trait(path: &Path, trait_name: &str) -> anyhow::Result<Option<orbita
     Ok(Some(orbital_lolo::unlower::PrintedTrait { text: dedented.join("\n"), transitions }))
 }
 
-fn describe_trait(value: Option<Value>, behavior: &str, trait_name: &str, from: Option<&Path>) -> anyhow::Result<Value> {
-    let resolved = resolve_from(behavior, from)?;
-    let entry = resolved_program(&resolved, behavior)?;
+fn describe_trait(value: Option<Value>, behavior: &str, trait_name: &str, from: Option<&Path>, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<Value> {
+    let resolved = resolve_from_in(behavior, from, reads)?;
+    let entry = resolved_program(&resolved, behavior, reads)?;
     let linked = linked_program(&entry)?;
     let program = &linked;
     let td = inline_trait(program, trait_name).ok_or_else(|| anyhow::anyhow!("no inline trait `{trait_name}` in `{}`", program.name))?;
@@ -620,11 +621,16 @@ fn describe_key(target: &DescribeTarget) -> String {
 /// The description a target asks for; a relative trait value resolves from the program file `from`. A describe reached
 /// while the same target is being described is refused with `ORB_DESCRIBE_CYCLE`, as a circular `uses` is.
 pub(crate) fn describe(target: DescribeTarget, from: Option<&Path>) -> anyhow::Result<Value> {
-    let _guard = Describing::enter(describe_key(&target))?;
-    describe_unguarded(target, from)
+    describe_in(target, from, &orbital_core::read_set::ReadRecorder::new())
 }
 
-fn describe_unguarded(target: DescribeTarget, from: Option<&Path>) -> anyhow::Result<Value> {
+/// [`describe`] noting every file the description reads on `reads`, a recorder the caller already holds.
+pub(crate) fn describe_in(target: DescribeTarget, from: Option<&Path>, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<Value> {
+    let _guard = Describing::enter(describe_key(&target))?;
+    describe_unguarded(target, from, reads)
+}
+
+fn describe_unguarded(target: DescribeTarget, from: Option<&Path>, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<Value> {
     let (value, behavior, trait_name) = match target {
         DescribeTarget::Value(value) => {
             let field = |k: &str| {
@@ -638,6 +644,7 @@ fn describe_unguarded(target: DescribeTarget, from: Option<&Path>) -> anyhow::Re
                 return Ok(serde_json::to_value(describe_behavior(
                     &field("behavior")?,
                     Some(&field("orbital")?),
+                    reads,
                 )?)?);
             }
             let (b, t) = (field("behavior")?, field("trait")?);
@@ -659,10 +666,10 @@ fn describe_unguarded(target: DescribeTarget, from: Option<&Path>) -> anyhow::Re
                 Some(i) => (spec[..i].to_string(), Some(spec[i + ORBITALS_SEGMENT.len()..].to_string())),
                 None => (spec.clone(), None),
             };
-            return Ok(serde_json::to_value(describe_behavior(&behavior, orbital.as_deref())?)?);
+            return Ok(serde_json::to_value(describe_behavior(&behavior, orbital.as_deref(), reads)?)?);
         }
     };
-    describe_trait(value, &behavior, &trait_name, from)
+    describe_trait(value, &behavior, &trait_name, from, reads)
 }
 
 #[cfg(test)]
@@ -677,7 +684,7 @@ mod tests {
             r#"{{"name":"Shop","version":"1.0.0"{header},"orbitals":[{{"name":"Shop","entity":{{"name":"ShopState","persistence":"runtime","fields":[{{"name":"id","type":"string","required":true}}]}},"traits":[{{"name":"Counter","linkedEntity":"ShopState","stateMachine":{{"states":[{{"name":"idle","isInitial":true}}],"events":[{{"key":"INIT","name":"Init"}}],"transitions":[{{"from":"idle","to":"idle","event":"INIT","effects":[]}}]}}}}],"pages":[]}}]}}"#
         );
         std::fs::write(&path, program).unwrap();
-        serde_json::to_value(describe_behavior(&path.display().to_string(), None).unwrap()).unwrap()
+        serde_json::to_value(describe_behavior(&path.display().to_string(), None, &Default::default()).unwrap()).unwrap()
     }
 
     #[test]
