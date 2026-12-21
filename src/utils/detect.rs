@@ -99,12 +99,9 @@ fn parse_schema_auto_typed_anchored(
         .map_err(TypedParseError::Lolo),
         InputSyntax::OrbJson => {
             let translated = translate_schema_content(content);
-            parse_schema(&translated)
-                .map(|mut schema| {
-                    orbital_core::stamp::ensure_stamped(&mut schema);
-                    schema
-                })
-                .map_err(|e| json_parse_error(&translated, e.to_string()))
+            let mut schema = parse_schema(&translated).map_err(|e| json_parse_error(&translated, e.to_string()))?;
+            orbital_core::stamp::ensure_stamped(&mut schema).map_err(|e| TypedParseError::Json(e.to_string()))?;
+            Ok(schema)
         }
     }
 }
@@ -129,12 +126,9 @@ pub fn parse_schema_auto_typed_with_map(
             .map_err(TypedParseError::Lolo),
         InputSyntax::OrbJson => {
             let translated = translate_schema_content(content);
-            parse_schema(&translated)
-                .map(|mut schema| {
-                    orbital_core::stamp::ensure_stamped(&mut schema);
-                    (schema, None)
-                })
-                .map_err(|e| json_parse_error(&translated, e.to_string()))
+            let mut schema = parse_schema(&translated).map_err(|e| json_parse_error(&translated, e.to_string()))?;
+            orbital_core::stamp::ensure_stamped(&mut schema).map_err(|e| TypedParseError::Json(e.to_string()))?;
+            Ok((schema, None))
         }
     }
 }

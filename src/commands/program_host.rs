@@ -299,7 +299,7 @@ fn stamped_schema(path: &Path, prior_path: Option<&Path>, imports_dir: Option<&P
     };
     let mut schema = load(path, "")?;
     let prior = prior_path.map(|p| load(p, "prior ")).transpose()?;
-    orbital_lolo::stamp_schema_identity(&mut schema, prior.as_ref(), &Default::default());
+    orbital_lolo::stamp_schema_identity(&mut schema, prior.as_ref(), &Default::default())?;
     if let Some(dir) = imports_dir {
         let packages = discover_packages(dir)?;
         let mut loader = ExternalOrbitalLoader::new(LoaderConfig { base_path: dir.to_path_buf(), packages, ..Default::default() });
@@ -664,17 +664,17 @@ pub(crate) fn resolved_program(path: &Path) -> anyhow::Result<(orbital_core::Orb
         Err(held) => held.schema().clone(),
     };
     if !as_it_is {
-        set_await_renders(&mut program);
+        set_await_renders(&mut program)?;
     }
     let lazy = lazy
         .into_iter()
         .map(|mut child| {
             if !as_it_is {
-                set_await_renders(&mut child.schema);
+                set_await_renders(&mut child.schema)?;
             }
-            (child.orb_ref, child.schema)
+            Ok((child.orb_ref, child.schema))
         })
-        .collect();
+        .collect::<Result<_, orbital_core::schema::instantiate::InstantiateError>>()?;
     Ok((program, lazy))
 }
 
