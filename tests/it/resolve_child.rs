@@ -175,3 +175,59 @@ fn p_086_r_resolve_bench() {
     let (wall, _) = resolve_wall(&app);
     println!("cold resolve of {}: {wall:?}", app.display());
 }
+
+#[derive(Default)]
+struct ShareCensus {
+    bound: usize,
+    inline: usize,
+    bodies: std::collections::HashSet<usize>,
+    inline_origins: std::collections::HashMap<(String, String), usize>,
+}
+
+fn census(schema: &orbital_core::OrbitalSchema, lazy: &[orbital_compiler::phases::lazy::ResolvedLazy], into: &mut ShareCensus) {
+    use orbital_core::schema::TraitReference;
+    for orbital in &schema.orbitals {
+        for reference in &orbital.traits {
+            match reference {
+                TraitReference::Bound { body, .. } => {
+                    into.bound += 1;
+                    into.bodies.insert(std::sync::Arc::as_ptr(body) as usize);
+                }
+                TraitReference::Inline(definition) => {
+                    into.inline += 1;
+                    if let Some(origin) = &definition.source_declaration {
+                        *into.inline_origins.entry((origin.trait_id.clone(), origin.fingerprint.clone())).or_default() += 1;
+                    }
+                }
+                TraitReference::Reference { .. } => {}
+            }
+        }
+    }
+    for part in lazy {
+        census(&part.schema, &part.lazy, into);
+    }
+}
+
+#[test]
+#[ignore = "tool: share rate and refusal reasons of the reference apps, resolved in-process (P-086 R)"]
+fn p_086_r_share_rate() {
+    let root = almadar_root();
+    for (name, rel) in REFERENCE_APPS {
+        let path = root.join(rel);
+        let content = std::fs::read_to_string(&path).expect("reads the program");
+        let schema = orbital_cli::parse_schema_auto_typed(&content, &path.display().to_string()).unwrap_or_else(|e| panic!("{name} parses: {e:?}"));
+        let _ = orbital_core_eval::link::take_refusals();
+        let options = orbital_compiler::CompilerOptions::from_env();
+        let (resolved, lazy) = orbital_compiler::phases::lazy::resolve_program_with_path(schema, &options, Some(&path)).unwrap_or_else(|e| panic!("{name} resolves: {e}"));
+        let refusals = orbital_core_eval::link::take_refusals();
+        let mut seen = ShareCensus::default();
+        census(&resolved, &lazy, &mut seen);
+        let shareable_inline: usize = seen.inline_origins.values().filter(|n| **n >= 2).sum();
+        println!("share {name}: bound={} inline={} bodies={} shareable_inline={shareable_inline}", seen.bound, seen.inline, seen.bodies.len());
+        let mut histogram = refusals;
+        histogram.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for ((phase, reason), n) in histogram {
+            println!("  {phase} {reason:?} = {n}");
+        }
+    }
+}
