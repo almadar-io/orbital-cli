@@ -154,6 +154,8 @@ impl PrintRequest {
             Some(Path::new(source_path)),
         )
         .map_err(|e| anyhow::anyhow!("resolve orb schema: {e}"))?;
+        let mut resolved = resolved;
+        orbital_core_eval::link::link(&mut resolved).map_err(|e| anyhow::anyhow!("link orb schema: {e}"))?;
         let units = match &self.unit {
             Some(unit) => vec![unit.clone()],
             None => manifest::unit_names(&resolved),
