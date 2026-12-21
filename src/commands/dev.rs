@@ -1414,7 +1414,10 @@ mod tests {
     #[test]
     fn a_resolved_entry_counts_the_lazy_pages_it_holds() {
         let bare = resolved_entry_bytes(&entry_over(None, Vec::new()));
-        let with_page = resolved_entry_bytes(&entry_over(None, vec![page("Late", None)]));
+        let kept = orbital_core::alloc_meter::Kept::start();
+        let mut with_page = entry_over(None, vec![page("Late", None)]);
+        with_page.held = kept.bytes();
+        let with_page = resolved_entry_bytes(&with_page);
         assert!(with_page > bare, "a held lazy page is counted: {bare} -> {with_page}");
     }
 
