@@ -311,6 +311,12 @@ fn resolved_program(r: &Resolved, spec: &str) -> anyhow::Result<std::sync::Arc<c
     crate::commands::dev::resolved_file(&r.path).map_err(|e| anyhow::anyhow!("cannot resolve `{spec}`: {e}"))
 }
 
+fn linked_program(entry: &crate::commands::dev::ResolvedEntry) -> anyhow::Result<OrbitalSchema> {
+    let mut linked = entry.schema().clone();
+    orbital_core_eval::link::link(&mut linked).map_err(|e| anyhow::anyhow!("cannot link `{}`: {e}", linked.name))?;
+    Ok(linked)
+}
+
 fn inline_trait<'a>(program: &'a OrbitalSchema, name: &str) -> Option<&'a TraitDefinition> {
     program.orbitals.iter().flat_map(|o| o.traits.iter()).find_map(|t| match t {
         TraitReference::Inline(td) if td.name == name => Some(&**td),
@@ -359,7 +365,8 @@ fn canonical_name(resolved: &Resolved, fallback: &str) -> String {
 fn describe_behavior(behavior: &str, only_orbital: Option<&str>) -> anyhow::Result<BehaviorDescription> {
     let resolved = resolve_from(behavior, None)?;
     let entry = resolved_program(&resolved, behavior)?;
-    let program = entry.schema();
+    let linked = linked_program(&entry)?;
+    let program = &linked;
     let canonical = canonical_name(&resolved, behavior);
     let program_json = serde_json::to_value(&program)?;
     let program_events: HashSet<String> = program.orbitals.iter().flat_map(orbital_event_names).collect();
@@ -469,7 +476,8 @@ pub(crate) fn describe_summary(spec: &str) -> anyhow::Result<Value> {
     };
     let resolved = resolve_from(&behavior, None)?;
     let entry = resolved_program(&resolved, &behavior)?;
-    let program = entry.schema();
+    let linked = linked_program(&entry)?;
+    let program = &linked;
     let canonical = canonical_name(&resolved, &behavior);
     let program_events: HashSet<String> = program.orbitals.iter().flat_map(orbital_event_names).collect();
     let knobs = knob_fields(program.config.as_ref(), &EventVocab { scalar: &program_events, member: &program_events })?;
@@ -535,7 +543,8 @@ fn authored_trait(path: &Path, trait_name: &str) -> anyhow::Result<Option<orbita
 fn describe_trait(value: Option<Value>, behavior: &str, trait_name: &str, from: Option<&Path>) -> anyhow::Result<Value> {
     let resolved = resolve_from(behavior, from)?;
     let entry = resolved_program(&resolved, behavior)?;
-    let program = entry.schema();
+    let linked = linked_program(&entry)?;
+    let program = &linked;
     let td = inline_trait(program, trait_name).ok_or_else(|| anyhow::anyhow!("no inline trait `{trait_name}` in `{}`", program.name))?;
     let mut keys: Vec<(&String, &ConfigField)> = td.config.iter().flatten().collect();
     keys.sort_by(|a, b| a.0.cmp(b.0));

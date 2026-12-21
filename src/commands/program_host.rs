@@ -747,11 +747,14 @@ pub(crate) fn resolved_read(path: &Path, output: Option<&Path>) -> anyhow::Resul
     }
     drop(content);
     let entry = super::dev::resolved_file(path)?;
-    let text = orbital_compiler::phases::lazy::resolved_json(entry.schema()).map_err(anyhow::Error::msg)?;
+    let mut linked_root = entry.schema().clone();
+    orbital_core_eval::link::link(&mut linked_root).map_err(|e| anyhow::anyhow!("program/read resolve: {e}"))?;
+    let text = orbital_compiler::phases::lazy::resolved_json(&linked_root).map_err(anyhow::Error::msg)?;
     match output {
         Some(out) => {
             std::fs::write(out, &text).map_err(|e| anyhow::anyhow!("Failed to write {}: {}", out.display(), e))?;
-            let (_, lazy) = super::dev::resolved_with_lazy(path)?;
+            let (_, mut lazy) = super::dev::resolved_with_lazy(path)?;
+            link_lazy_tree(&mut lazy)?;
             orbital_compiler::phases::lazy::write_resolved_lazy(out.parent().unwrap_or(Path::new(".")), &lazy)
                 .map_err(|e| anyhow::anyhow!("Failed to write lazy behaviors beside {}: {}", out.display(), e))?;
         }
@@ -763,6 +766,14 @@ pub(crate) fn resolved_read(path: &Path, output: Option<&Path>) -> anyhow::Resul
         None => {}
     }
     Ok(ResolvedRead { text, loaded_resolved: false, program_path: output.map(Path::to_path_buf) })
+}
+
+pub(super) fn link_lazy_tree(lazy: &mut [orbital_compiler::phases::lazy::ResolvedLazy]) -> anyhow::Result<()> {
+    for child in lazy {
+        orbital_core_eval::link::link(&mut child.schema).map_err(|e| anyhow::anyhow!("program/read resolve: {e}"))?;
+        link_lazy_tree(&mut child.lazy)?;
+    }
+    Ok(())
 }
 
 fn to_json(value: &Value) -> serde_json::Value {
@@ -1164,7 +1175,9 @@ fn write_declared_boot_loader(path: &Path, source: &Path, output: &Path, web_cli
         std::fs::create_dir_all(&public).map_err(|e| failure(format!("{op}: the declared title: {e}")))?;
         std::fs::write(public.join("boot-title.txt"), name).map_err(|e| failure(format!("{op}: the declared title: {e}")))?;
     }
-    let Some((trait_name, initial)) = declared_loader_trait(&schema) else { return Ok(()) };
+    let mut linked = schema.clone();
+    orbital_core_eval::link::link(&mut linked).map_err(|e| failure(format!("{op}: the declared boot loader: {e}")))?;
+    let Some((trait_name, initial)) = declared_loader_trait(&linked) else { return Ok(()) };
     let locale = schema.locales.as_ref().and_then(|l| l.first()).map(orbital_core::schema::NonEmptyText::as_str);
     let target = crate::utils::desktop::target().map_err(|e| failure(format!("{op}: the declared boot loader: {e}")))?;
     let slots = orbital_core::client::render_probe::played_render_facts(
@@ -2236,7 +2249,9 @@ impl ProgramHost {
 /// `lazySource` its lazy programs are read from one file at a time (`behavior/resolve { lazy }`, `program/open`).
 fn resolved_behavior_program(path: &Path, behavior: &str, split_pages: bool) -> anyhow::Result<Value> {
     let entry = crate::commands::dev::resolved_file_split(path, split_pages)?;
-    let mut program = orbital_core::value_serialize::to_value(entry.schema())?;
+    let mut linked = entry.schema().clone();
+    orbital_core_eval::link::link(&mut linked).map_err(|e| anyhow::anyhow!("behavior/resolve: {e}"))?;
+    let mut program = orbital_core::value_serialize::to_value(&linked)?;
     with_client_metadata(&mut program);
     if let (false, Some(fields)) = (!entry.has_lazy(), program.as_object_mut()) {
         let mut source = orbital_core::ValueMap::from_iter([("behavior".into(), Value::String(behavior.into()))]);
@@ -2270,6 +2285,7 @@ fn resolved_lazy_program(path: &Path, file: &str, split_pages: bool) -> Result<V
     let mut program = crate::commands::dev::resolved_lazy_page(path, file, split_pages)
         .map_err(LazyRead::Failed)?
         .ok_or_else(|| LazyRead::NotFound(format!("{} has no lazy page whose file is `{file}`", path.display())))?;
+    orbital_core_eval::link::link(&mut program).map_err(|e| LazyRead::Failed(anyhow::anyhow!("behavior/resolve: {e}")))?;
     orbital_core_eval::link::normalize_fn_shapes(&mut program);
     orbital_core::value_serialize::to_value(&program).map_err(|e| LazyRead::Failed(anyhow::anyhow!(e.to_string())))
 }
@@ -3441,6 +3457,34 @@ orbital O {
     }
 
     #[test]
+    fn describe_lists_every_trait_of_a_shared_atom() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::Builder::new().prefix(".describe-shared-").tempdir_in(".").expect("tempdir under the describe root");
+        std::fs::write(
+            dir.path().join("upstream.orb"),
+            r#"{ "name": "up", "version": "1.0.0", "orbitals": [{ "name": "DocOrbital",
+              "entity": { "name": "Doc", "persistence": "runtime", "fields": [{ "name": "id", "type": "string", "required": true }] },
+              "traits": [{ "name": "DocView", "linkedEntity": "Doc",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "OPEN" }],
+                  "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["render-ui", "main", { "type": "typography", "content": "x" }]] }] } }],
+              "pages": [{ "name": "DocPage", "path": "/docs", "traits": [{ "ref": "DocView" }] }] }] }"#,
+        )
+        .unwrap();
+        let importer = |name: &str| {
+            format!(
+                r#"{{ "name": "{name}", "uses": [{{ "from": "./upstream.orb", "as": "Up" }}], "entity": "Up.orbitals.DocOrbital.entity",
+                  "traits": [], "reference": {{ "ref": "Up.orbitals.DocOrbital" }} }}"#
+            )
+        };
+        let source = dir.path().join("consumer.orb");
+        std::fs::write(&source, format!(r#"{{ "name": "c", "version": "1.0.0", "orbitals": [{}, {}] }}"#, importer("First"), importer("Second"))).unwrap();
+        let value = from_json(serde_json::json!({ "behavior": source.display().to_string() })).unwrap();
+        let described = json(&ProgramHost.run("behavior/describe", &[value]).expect("describes"));
+        let listed: usize = described["orbitals"].as_array().into_iter().flatten().map(|o| o["traits"].as_array().map_or(0, Vec::len)).sum();
+        assert_eq!(listed, 2, "both uses of the shared atom list their trait: {described}");
+    }
+
+    #[test]
     fn read_with_resolve_answers_where_the_kernel_places_a_server_call_elsewhere() {
         orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4030,7 +4074,9 @@ orbital O {
         let file = dir.path().join("dead-guard.lolo");
         std::fs::write(&file, DEAD_GUARD_GRANT).unwrap();
         let cold = super::super::dev::resolved_file(&file).expect("resolves");
-        let guards: Vec<String> = cold.schema().orbitals.iter().flat_map(|o| o.traits.iter()).filter_map(|t| match t {
+        let mut linked_cold = cold.schema().clone();
+        orbital_core_eval::link::link(&mut linked_cold).expect("links");
+        let guards: Vec<String> = linked_cold.orbitals.iter().flat_map(|o| o.traits.iter()).filter_map(|t| match t {
             orbital_core::schema::TraitReference::Inline(td) => Some(td),
             _ => None,
         }).flat_map(|td| td.state_machine.transitions.iter().map(|tr| format!("{} guard {:?} dead {}", tr.event, tr.guard, tr.guard.as_ref().is_some_and(|g| g.is_statically_false())))).collect();
