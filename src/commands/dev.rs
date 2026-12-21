@@ -646,6 +646,7 @@ fn resolve_uncached(key: ResolvedKey, options: &orbital_compiler::CompilerOption
     let parsed = reads.read_to_string(path)
         .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path.display(), e))
         .and_then(|content| {
+            warm_imports(&content, options, path);
             tracing::info_span!(target: orbital_core::logging::ns::CLI, "parse").in_scope(|| crate::utils::parse_schema_auto_in(&content, &path.display().to_string(), reads))
                 .map_err(|e| anyhow::anyhow!("Failed to parse {}: {}", path.display(), e))
         });
@@ -657,6 +658,24 @@ fn resolve_uncached(key: ResolvedKey, options: &orbital_compiler::CompilerOption
         }
     };
     store(key, schema, options, path, store_now, kept)
+}
+
+/// Lowers the files a `.lolo` program uses on worker threads before the program itself lowers, so the contract checks of
+/// its lowering read each of them lowered instead of lowering them one after another.
+fn warm_imports(content: &str, options: &orbital_compiler::CompilerOptions, path: &Path) {
+    if path.extension().is_none_or(|ext| ext != "lolo") {
+        return;
+    }
+    let Ok(program) = orbital_lolo::parse_str(content) else {
+        return;
+    };
+    let mut imports: Vec<String> = Vec::new();
+    for declaration in program.uses.iter().chain(program.orbitals.iter().flat_map(|orbital| orbital.uses.iter())) {
+        if !imports.contains(&declaration.path) {
+            imports.push(declaration.path.clone());
+        }
+    }
+    let _ = orbital_compiler::loader::prelower(&options.inline.loader_config, Some(path), &imports, &Default::default());
 }
 
 /// A server resolves a program it has not stored in a child copy of this orb, which stores it before it exits, and
