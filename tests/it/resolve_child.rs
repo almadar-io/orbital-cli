@@ -134,13 +134,31 @@ fn resolve_wall(program: &std::path::Path) -> (std::time::Duration, String) {
         .into_iter()
         .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("program-")))
         .map(|p| {
-            let stored = orbital_core::blobs::blob_json(&std::fs::read(&p).expect("reads the stored program")).expect("a stored program reads back with its `$def` references expanded");
+            let mut stored = orbital_core::blobs::blob_json(&std::fs::read(&p).expect("reads the stored program")).expect("a stored program reads back with its `$def` references expanded");
+            if std::env::var_os("P086_R_LINK").is_some() {
+                stored = linked_stored(stored);
+            }
             Sha256::digest(serde_json::to_vec(&serde_json::json!([stored["schema"], stored["lazy"]])).expect("serializes"))
         })
         .map(|d| d.iter().map(|b| format!("{b:02x}")).collect::<String>())
         .collect();
     digests.sort();
     (wall, digests.join("+"))
+}
+
+/// The stored program with every bound use linked, so the digest compares to a program stored before R16.
+fn linked_stored(mut stored: serde_json::Value) -> serde_json::Value {
+    fn link_part(mut part: orbital_compiler::phases::lazy::ResolvedLazy) -> orbital_compiler::phases::lazy::ResolvedLazy {
+        orbital_core_eval::link::link(&mut part.schema).expect("a stored lazy part links");
+        part.lazy = part.lazy.into_iter().map(link_part).collect();
+        part
+    }
+    let mut schema: orbital_core::OrbitalSchema = serde_json::from_value(stored["schema"].take()).expect("a stored schema reads typed");
+    orbital_core_eval::link::link(&mut schema).expect("a stored program links");
+    stored["schema"] = serde_json::to_value(&schema).expect("serializes");
+    let lazy: Vec<orbital_compiler::phases::lazy::ResolvedLazy> = serde_json::from_value(stored["lazy"].take()).expect("stored lazy parts read typed");
+    stored["lazy"] = serde_json::to_value(lazy.into_iter().map(link_part).collect::<Vec<_>>()).expect("serializes");
+    stored
 }
 
 #[test]
