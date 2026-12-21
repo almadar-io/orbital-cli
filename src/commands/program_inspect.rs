@@ -81,12 +81,14 @@ pub(crate) fn inspect(source: &str, options: &Value) -> Result<Value, SubstrateF
     compiler.inline.session = Some(session.clone());
     let original = schema.clone();
     let authored_program = original.clone();
-    let (program, lazy) = orbital_compiler::phases::lazy::resolve_program_with_path(
+    let (mut program, lazy) = orbital_compiler::phases::lazy::resolve_program_with_path(
         schema,
         &compiler,
         Some(Path::new(path)),
     )
     .map_err(|e| failure(format!("program/read inspect: {e}")))?;
+    orbital_core::schema::instantiate::link(&mut program)
+        .map_err(|e| failure(format!("program/read inspect: {e}")))?;
     let mut documents = BTreeMap::new();
     documents.insert(
         PathBuf::from(path),
