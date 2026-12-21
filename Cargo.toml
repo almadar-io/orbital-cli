@@ -27,6 +27,7 @@ libmimalloc-sys = { version = "0.1", default-features = false, features = ["exte
 # Core crates
 orbital-core = { git = "https://github.com/almadar-io/orbital-core", branch = "main", features = ["native"] }
 orbital-core-runtime = { git = "https://github.com/almadar-io/orbital-core", branch = "main", default-features = false }
+orbital-core-eval = { git = "https://github.com/almadar-io/orbital-core", branch = "main" }
 orbital-compiler = { git = "https://github.com/almadar-io/orbital-compiler", branch = "main" }
 orbital-lolo = { git = "https://github.com/almadar-io/orbital-lolo", branch = "main" }
 # The native orb answers `gpu/*` through orbital-canvas.

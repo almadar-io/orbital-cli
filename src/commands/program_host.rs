@@ -398,13 +398,24 @@ pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, o
     use orbital_compiler::phases::lazy::resolved_value as canonical;
     use orbital_core::value_serialize::to_value;
     let (entry, lazy) = super::dev::resolved_with_lazy(path)?;
-    let resolved = entry.schema();
+    let mut linked_root = entry.schema().clone();
+    orbital_core_eval::link::link(&mut linked_root).map_err(|e| anyhow::anyhow!("program/read resolve: {e}"))?;
+    let resolved = &linked_root;
+    let linked_lazy = lazy
+        .iter()
+        .map(|child| {
+            let mut schema = child.schema.clone();
+            orbital_core_eval::link::link(&mut schema).map_err(|e| anyhow::anyhow!("program/read resolve: {e}"))?;
+            Ok(schema)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let children = lazy
         .iter()
-        .map(|child| Ok((to_value(&child.orbital)?, canonical(&child.schema).map_err(anyhow::Error::msg)?)))
+        .zip(&linked_lazy)
+        .map(|(child, schema)| Ok((to_value(&child.orbital)?, canonical(schema).map_err(anyhow::Error::msg)?)))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let program = canonical(resolved).map_err(anyhow::Error::msg)?;
-    let schemas: Vec<&orbital_core::OrbitalSchema> = std::iter::once(resolved).chain(lazy.iter().map(|child| &child.schema)).collect();
+    let schemas: Vec<&orbital_core::OrbitalSchema> = std::iter::once(resolved).chain(linked_lazy.iter()).collect();
     let programs: Vec<&Value> = std::iter::once(&program).chain(children.iter().map(|(_, child)| child)).collect();
     let placed = if placements { Some(effect_placements_value(&schemas, &programs)?) } else { None };
     let checked = if load_check {
@@ -1733,7 +1744,7 @@ impl ProgramHost {
                 (&given, pass)
             }
         };
-        let findings = orbital_core::runtime::os_grants::os_grant_findings(schema, pass).map_err(|e| failure(format!("{op}: {}: {e}", e.code())))?;
+        let findings = orbital_core_eval::os_grants::os_grant_findings(schema, pass).map_err(|e| failure(format!("{op}: {}: {e}", e.code())))?;
         serialized(&orbital_core::runtime::os_grants::OsGrantsReport { findings })
     }
 
@@ -2259,7 +2270,7 @@ fn resolved_lazy_program(path: &Path, file: &str, split_pages: bool) -> Result<V
     let mut program = crate::commands::dev::resolved_lazy_page(path, file, split_pages)
         .map_err(LazyRead::Failed)?
         .ok_or_else(|| LazyRead::NotFound(format!("{} has no lazy page whose file is `{file}`", path.display())))?;
-    orbital_core::schema::normalize_fn_shapes(&mut program);
+    orbital_core_eval::link::normalize_fn_shapes(&mut program);
     orbital_core::value_serialize::to_value(&program).map_err(|e| LazyRead::Failed(anyhow::anyhow!(e.to_string())))
 }
 
@@ -3393,6 +3404,42 @@ orbital O {
         assert!(answer.get("placements").is_none(), "placements are answered only when asked: {answer}");
     }
 
+    /// G-ORBITAL-CLI-012: a resolve answer is linked, so two uses of one atom reach a reader as two named traits.
+    #[test]
+    fn g_orbital_cli_012_read_with_resolve_answers_every_trait_of_a_shared_atom_with_its_name() {
+        orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("upstream.orb"),
+            r#"{ "name": "up", "version": "1.0.0", "orbitals": [{ "name": "DocOrbital",
+              "entity": { "name": "Doc", "persistence": "runtime", "fields": [{ "name": "id", "type": "string", "required": true }] },
+              "traits": [{ "name": "DocView", "linkedEntity": "Doc",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "OPEN" }],
+                  "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["render-ui", "main", { "type": "typography", "content": "x" }]] }] } }],
+              "pages": [{ "name": "DocPage", "path": "/docs", "traits": [{ "ref": "DocView" }] }] }] }"#,
+        )
+        .unwrap();
+        let importer = |name: &str| {
+            format!(
+                r#"{{ "name": "{name}", "uses": [{{ "from": "./upstream.orb", "as": "Up" }}], "entity": "Up.orbitals.DocOrbital.entity",
+                  "traits": [], "reference": {{ "ref": "Up.orbitals.DocOrbital" }} }}"#
+            )
+        };
+        let source = dir.path().join("consumer.orb");
+        std::fs::write(&source, format!(r#"{{ "name": "c", "version": "1.0.0", "orbitals": [{}, {}] }}"#, importer("First"), importer("Second"))).unwrap();
+        let options = from_json(serde_json::json!({ "resolve": true, "text": false, "path": source.display().to_string() })).unwrap();
+        let answer = json(&ProgramHost.run("program/read", &[Value::String(String::new().into()), options]).expect("resolves"));
+        let names: Vec<_> = answer["program"]["orbitals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|o| o["traits"].as_array().into_iter().flatten())
+            .map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names.len(), 2, "{answer}");
+        assert!(names.iter().all(Option::is_some), "every answered trait carries its name: {answer}");
+    }
+
     #[test]
     fn read_with_resolve_answers_where_the_kernel_places_a_server_call_elsewhere() {
         orbital_compiler::loader::register_source_lowerer(|path, _, _| crate::lower_lolo_file(path));
@@ -3989,7 +4036,7 @@ orbital O {
         }).flat_map(|td| td.state_machine.transitions.iter().map(|tr| format!("{} guard {:?} dead {}", tr.event, tr.guard, tr.guard.as_ref().is_some_and(|g| g.is_statically_false())))).collect();
         let stored: orbital_core::OrbitalSchema = orbital_core::json_value::from_json_value(&serde_json::to_value(cold.schema()).expect("serializes")).expect("reads back");
         let unused = |schema: &orbital_core::OrbitalSchema| -> Vec<String> {
-            orbital_core::runtime::os_grants::os_grant_findings(schema, orbital_core::runtime::os_grants::OsGrantPass::Final)
+            orbital_core_eval::os_grants::os_grant_findings(schema, orbital_core::runtime::os_grants::OsGrantPass::Final)
                 .expect("checks").iter().filter(|f| f.code == orbital_core::runtime::os_grants::OsGrantFindingCode::Unused).map(|f| f.site.clone()).collect()
         };
         let (held, read_back) = (unused(cold.schema()), unused(&stored));
@@ -4027,7 +4074,7 @@ orbital O {
         assert_eq!(held(cold.schema()).env, vec!["COMPOSED_VAR".to_string()], "the grant behind the gated call stays, the one no call uses is pruned");
         assert_eq!(held(&stored), held(cold.schema()), "the stored form carries the same grants and stamp");
         let unused = |schema: &orbital_core::OrbitalSchema| -> Vec<String> {
-            orbital_core::runtime::os_grants::os_grant_findings(schema, orbital_core::runtime::os_grants::OsGrantPass::Final)
+            orbital_core_eval::os_grants::os_grant_findings(schema, orbital_core::runtime::os_grants::OsGrantPass::Final)
                 .expect("checks").iter().filter(|f| f.code == orbital_core::runtime::os_grants::OsGrantFindingCode::Unused).map(|f| f.site.clone()).collect()
         };
         assert!(unused(cold.schema()).is_empty() && unused(&stored).is_empty(), "the gated call's grant is used on both");

@@ -7,7 +7,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 - **Codes:** new gaps use this repo's prefix `G-ORBITAL-CLI-`. Take the "Next code" below, then bump it in the same edit. Codes are never reused or renamed.
 - **Close by deleting.** Remove the entry in the same commit as the fix.
 
-Next code: `G-ORBITAL-CLI-012`
+Next code: `G-ORBITAL-CLI-013`
 
 - **G-ORBITAL-CLI-008** [mechanical] — Nine CLI integration tests are red because their fixture programs predate validate rules added since: `relative_lolo_imports` (2), `validate_compile_error_json` (2), `live_registry` (2) and `native_shell_mixed_resolved_schema` (3) expect `valid: true`, and their programs now fail `ORB_ENTITY_WRITE_UNDECLARED` / `ORB_ENTITY_READ_UNDECLARED` (no `@create`/`@read`), `ORB_FETCH_UNBOUNDED` and `ORB_EFF_SERVER_EFFECT_NO_FAILURE_ROUTE`. The rules are right; the fixtures need their policies, limits and failure routes declared. Seen 2026-11-15 running the suite for P-034 memory round 2 (unrelated to it). Also, seen 2026-11-16: the unit test `program_host::tests::read_with_findings_surfaces_the_l1_warnings_the_lowered_program_loses` expects one finding for `app Foo "1.0.0"`, but `source_findings` (`utils/validation.rs`, full `parse_str`) has also reported `ORB_L_APP_HEADER_DESCRIPTION_MISSING` for a header with no description since 2026-11-07; the test's headers need a `description:`. Reproduce: `cargo test -p orbital-cli --test it validate_compile_error_json`. Prevention rung: (3) the verifiers (the suite run at each rule change). Severity: medium. Root cause: OK7.
 

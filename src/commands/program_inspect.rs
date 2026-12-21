@@ -87,7 +87,7 @@ pub(crate) fn inspect(source: &str, options: &Value) -> Result<Value, SubstrateF
         Some(Path::new(path)),
     )
     .map_err(|e| failure(format!("program/read inspect: {e}")))?;
-    orbital_core::schema::instantiate::link(&mut program)
+    orbital_core_eval::link::link(&mut program)
         .map_err(|e| failure(format!("program/read inspect: {e}")))?;
     let mut documents = BTreeMap::new();
     documents.insert(

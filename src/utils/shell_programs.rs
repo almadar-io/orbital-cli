@@ -95,7 +95,7 @@ pub(crate) fn generate(
         let served = if needs_served {
             let app = if split.1.is_empty() {
                 let mut app = split.0.clone();
-                orbital_core::schema::normalize_fn_shapes(&mut app);
+                orbital_core_eval::link::normalize_fn_shapes(&mut app);
                 Ok(app)
             } else {
                 resolve_compiled_schema(compile_path, source_path)
@@ -164,7 +164,7 @@ fn client_split(
 ) -> (Option<orbital_core::OrbitalSchema>, Vec<shell_protocol::LazyProgram>) {
     let (program, lazy) = split;
     let mut program = program.clone();
-    orbital_core::schema::normalize_fn_shapes(&mut program);
+    orbital_core_eval::link::normalize_fn_shapes(&mut program);
     let mut flat = Vec::new();
     flatten_lazy(lazy, "", &mut flat);
     (Some(program), flat)
@@ -174,7 +174,7 @@ pub(crate) fn flatten_lazy(lazy: &[orbital_compiler::phases::lazy::ResolvedLazy]
     for item in lazy {
         let orb_ref = if folder.is_empty() { item.orb_ref.clone() } else { format!("{folder}/{}", item.orb_ref) };
         let mut program = item.schema.clone();
-        orbital_core::schema::normalize_fn_shapes(&mut program);
+        orbital_core_eval::link::normalize_fn_shapes(&mut program);
         let child_folder = orb_ref.rsplit_once('/').map(|(dir, _)| dir.to_string()).unwrap_or_default();
         into.push(shell_protocol::LazyProgram { orb_ref, program });
         flatten_lazy(&item.lazy, &child_folder, into);
