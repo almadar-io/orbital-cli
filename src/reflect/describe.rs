@@ -328,10 +328,10 @@ fn call_site_refs(schema: &OrbitalSchema, orbital: &str) -> HashMap<String, Stri
         .filter_map(|t| match t {
             TraitReference::Reference {
                 reference: Some(path),
-                name,
+                binding,
                 ..
             } => {
-                let local = name.as_deref().unwrap_or(path);
+                let local = binding.name.as_deref().unwrap_or(path);
                 (local != path).then(|| (local.to_string(), path.clone()))
             }
             _ => None,
