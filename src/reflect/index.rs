@@ -406,7 +406,7 @@ pub(crate) fn package_rows(packages: &[BehaviorPackage], pi: usize, depth: RowDe
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let Some(file) = files.get(i) else { break };
-                    if done > 0 && done % RELOAD_EVERY == 0 {
+                    if done > 0 && done.is_multiple_of(RELOAD_EVERY) {
                         match Programs::new(packages, &owners) {
                             Ok(p) => fresh = p,
                             Err(_) => return,

@@ -58,7 +58,7 @@ sha2 = "0.10"
 tempfile = "3.10"
 
 [dev-dependencies]
-orbital-core = { git = "https://github.com/almadar-io/orbital-core", branch = "main", features = ["native", "test-support"] }
+orbital-core = { git = "https://github.com/almadar-io/orbital-core", branch = "main", features = ["native"] }
 orbital-test-support = { package = "orbital-integration-tests", git = "https://github.com/almadar-io/orbital-integration-tests", branch = "main" }
 pretty_assertions = "1.4"
 syn = { version = "2", features = ["full"] }

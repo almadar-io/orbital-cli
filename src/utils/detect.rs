@@ -115,16 +115,9 @@ fn parse_schema_auto_typed_anchored(
 }
 
 /// [`parse_schema_auto_typed`] additionally returning the L2 source map (see
-/// [`orbital_lolo::source_map::LoloSourceMap`]) on the `.lolo` branch; `None`
-/// for `.orb` JSON input (there's no `.lolo` source to map back to).
-pub fn parse_schema_auto_typed_with_map(
-    content: &str,
-    source_path: &str,
-) -> Result<(orbital_core::schema::OrbitalSchema, Option<orbital_lolo::LoloSourceMap>), TypedParseError> {
-    parse_schema_auto_typed_with_map_in(content, source_path, &orbital_core::read_set::ReadRecorder::new())
-}
-
-/// [`parse_schema_auto_typed_with_map`] noting every file a `.lolo` lowering reads on `reads`.
+/// [`orbital_lolo::source_map::LoloSourceMap`]) on the `.lolo` branch (`None`
+/// for `.orb` JSON input, which has no `.lolo` source to map back to), and
+/// noting every file a `.lolo` lowering reads on `reads`.
 pub fn parse_schema_auto_typed_with_map_in(
     content: &str,
     source_path: &str,
@@ -448,7 +441,7 @@ pub(crate) fn typed_parse_error_to_json(
                         {
                             let line_text =
                                 s.lines().nth((span.line as usize).saturating_sub(1)).unwrap_or("");
-                            let mut parts = line_text.trim_start().split_whitespace();
+                            let mut parts = line_text.split_whitespace();
                             if parts.next().is_some() && parts.next() == Some("->") {
                                 // Same arm shape, two different mistakes: inside
                                 // a `listens { … }` block it is invented routing
@@ -1441,6 +1434,9 @@ fn surplus_closer_hint(source: &str, line: usize, col: usize) -> Option<(String,
     ))
 }
 
+/// The open delimiter stack and the first mismatched closer, each as (char, line, col).
+type DelimiterReplay = (Vec<(char, usize, usize)>, Option<(char, usize, usize)>);
+
 /// Replay `(`/`[`/`{` nesting from the top of `source` to just before
 /// (line, col), skipping string literals and `;;` comments. Returns the
 /// delimiter stack at that point plus the FIRST closer that did not match
@@ -1448,11 +1444,7 @@ fn surplus_closer_hint(source: &str, line: usize, col: usize) -> Option<(String,
 /// anomaly in the file). Mismatched closers do NOT pop (only a matching
 /// closer does), so the stale opener stays on top — which is exactly the
 /// culprit to report.
-fn replay_delimiters(
-    source: &str,
-    err_line: usize,
-    err_col: usize,
-) -> (Vec<(char, usize, usize)>, Option<(char, usize, usize)>) {
+fn replay_delimiters(source: &str, err_line: usize, err_col: usize) -> DelimiterReplay {
     let mut stack: Vec<(char, usize, usize)> = Vec::new();
     let mut first_mismatch: Option<(char, usize, usize)> = None;
     let record_mismatch = |c: char, l: usize, co: usize, fm: &mut Option<(char, usize, usize)>| {

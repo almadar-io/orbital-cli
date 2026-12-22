@@ -368,7 +368,7 @@ fn describe_behavior(behavior: &str, only_orbital: Option<&str>, reads: &orbital
     let linked = linked_program(&entry)?;
     let program = &linked;
     let canonical = canonical_name(&resolved, behavior);
-    let program_json = serde_json::to_value(&program)?;
+    let program_json = serde_json::to_value(program)?;
     let program_events: HashSet<String> = program.orbitals.iter().flat_map(orbital_event_names).collect();
     let mut orbitals = Vec::new();
     for orbital in &program.orbitals {

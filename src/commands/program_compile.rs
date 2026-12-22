@@ -303,8 +303,8 @@ fn fetch_url(url: &str) -> Result<Vec<u8>, String> {
 }
 
 fn compile_mixed(
-    path: &PathBuf,
-    output: &PathBuf,
+    path: &Path,
+    output: &Path,
     frontend: Option<ShellType>,
     backend: Option<ShellType>,
     theme_sheet: &orbital_core::runtime::theme::ThemeSheet,

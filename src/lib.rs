@@ -284,7 +284,7 @@ fn run_command(args: &[String]) -> anyhow::Result<i32> {
         return Ok(answer.code);
     }
 
-    if let Some(message) = commands::program_command::not_installed(&args) {
+    if let Some(message) = commands::program_command::not_installed(args) {
         // A command program missing because the language data is not installed or invalid: the typed preflight error
         // names the cause and its fix; only with the language data in place is the program itself the missing piece.
         crate::utils::require_language_data()?;
@@ -296,10 +296,7 @@ fn run_command(args: &[String]) -> anyhow::Result<i32> {
         return Ok(0);
     }
 
-    let needs_language_data = !matches!(
-        &cli.command,
-        None
-    );
+    let needs_language_data = cli.command.is_some();
     if needs_language_data {
         tracing::info_span!(target: ns::CLI, "language data").in_scope(crate::utils::require_language_data)?;
     }

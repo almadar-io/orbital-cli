@@ -280,6 +280,7 @@ pub(crate) fn formatted_text(content: &str, label: &str) -> anyhow::Result<Strin
 
 /// What `program/read { stamp }` answers for the `.orb` at `path`: ids and ledger minted by the one `stamp_identity`
 /// authority (`prior` anchors id reuse; `imports_dir` resolves cross-file id edges), keys sorted.
+#[cfg(test)]
 fn stamped_json(path: &Path, prior_path: Option<&Path>, imports_dir: Option<&Path>) -> anyhow::Result<String> {
     stamped_text(&stamped_schema(path, prior_path, imports_dir)?)
 }
@@ -387,7 +388,20 @@ pub(crate) fn resolve_vectors(
 /// keys in declaration order; nothing is written, so a program with lazy behaviors or locales is not refused.
 #[cfg(test)]
 pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Value> {
-    resolved_value_with(path, placements, false, false, false, false, false, false, &[])
+    resolved_value_with(path, ReadFacts { placements, ..Default::default() })
+}
+
+/// The facts [`resolved_value_with`] answers beside the program.
+#[derive(Default)]
+pub(crate) struct ReadFacts<'a> {
+    pub placements: bool,
+    pub owners: bool,
+    pub origin: bool,
+    pub load_check: bool,
+    pub hosts: bool,
+    pub guests: bool,
+    pub client_dropped: bool,
+    pub guest_paths: &'a [GuestPath],
 }
 
 /// [`resolved_value`], with `owners`: the kernel's owners fact of the root program (`program/inputs { owners: true }`'s
@@ -396,7 +410,8 @@ pub(crate) fn resolved_value(path: &Path, placements: bool) -> anyhow::Result<Va
 /// (EXEC-LOAD-3) of the root program and of each lazy one, every finding a validation error (`code`, `path`, `message`,
 /// `entity?`, `field?`); nothing is registered. With `origin`: the root program's client origin table (`{ entries: [{ trait,
 /// event, origin }] }`, the table the kernel's client gate reads, G-CROSS-959), from the same registered kernel.
-pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, origin: bool, load_check: bool, hosts: bool, guests: bool, client_dropped: bool, guest_paths: &[GuestPath]) -> anyhow::Result<Value> {
+pub(crate) fn resolved_value_with(path: &Path, facts: ReadFacts<'_>) -> anyhow::Result<Value> {
+    let ReadFacts { placements, owners, origin, load_check, hosts, guests, client_dropped, guest_paths } = facts;
     use orbital_compiler::phases::lazy::resolved_value as canonical;
     use orbital_core::value_serialize::to_value;
     let (entry, lazy) = super::dev::resolved_with_lazy(path)?;
@@ -477,7 +492,7 @@ fn guest_specs(value: &Value, found: &mut Vec<String>) {
         Value::Array(items) => {
             let items: &[Value] = items.as_boxed().unwrap_or_default();
             if let [Value::String(head), Value::String(spec)] = items {
-                if head.to_string() == "behavior/ref" {
+                if *head == "behavior/ref" {
                     let spec = spec.to_string();
                     if !found.contains(&spec) {
                         found.push(spec);
@@ -629,6 +644,7 @@ fn client_dropped_fact(program: &Value) -> serde_json::Result<Value> {
 }
 
 /// The owners fact of `schema` as the kernel computes it, from a kernel the program is only registered in.
+#[cfg(test)]
 pub(crate) fn owners_fact_of(schema: orbital_core::OrbitalSchema) -> Result<Value, orbital_core::runtime::KernelError> {
     registered_kernel(schema).map(|kernel| kernel.owners_fact())
 }
@@ -652,7 +668,7 @@ fn effect_placements_value(schemas: &[&orbital_core::OrbitalSchema], programs: &
     use orbital_core::effects::runs_on::{effect_placements, Residence};
     use orbital_core::schema::EntityRef;
     let residence = Residence::of_entities(schemas.iter().flat_map(|schema| schema.orbitals.iter()).flat_map(|o| {
-        std::iter::once(&o.entity).chain(o.auxiliary_entities.iter().flatten()).filter_map(|e| match e {
+        o.entity_refs().filter_map(|e| match e {
             EntityRef::Inline(def) => Some(def),
             _ => None,
         })
@@ -1520,10 +1536,6 @@ fn generate_answer(report: &orbital_compiler::mixed::CompileReport, web_client: 
     })
 }
 
-fn resolve_parsed(schema: orbital_core::OrbitalSchema, path: &Path) -> anyhow::Result<orbital_core::OrbitalSchema> {
-    Ok(resolve_parsed_with_lazy(schema, path)?.0)
-}
-
 fn resolve_parsed_with_lazy(
     schema: orbital_core::OrbitalSchema,
     path: &Path,
@@ -1600,7 +1612,7 @@ fn without_store_drivers(schema: &mut orbital_core::OrbitalSchema) {
     use orbital_core::schema::EntityRef;
     schema.store = None;
     for orbital in &mut schema.orbitals {
-        for entity in std::iter::once(&mut orbital.entity).chain(orbital.auxiliary_entities.iter_mut().flatten()) {
+        for entity in orbital.entity_refs_mut() {
             if let EntityRef::Inline(definition) = entity {
                 definition.store = None;
             }
@@ -1616,10 +1628,20 @@ fn lazy_without_store_drivers(lazy: &mut [orbital_compiler::phases::lazy::Resolv
     }
 }
 
+/// How [`run_cascade`] plays its steps.
+struct CascadeOptions {
+    live: bool,
+    cost: bool,
+    keep_states: bool,
+    memory_store: bool,
+    entity_after: bool,
+}
+
 /// Replays `steps` on the program at `path` (`orb execute --steps`); `live` answers their os/* and http asks on the
 /// native program host instead of leaving keyed ones pending (G-ORB-459).
 /// `keep_states` keeps every trait's state and every executed trait's entity on each step, which only the raw report prints.
-fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, live: bool, cost: bool, keep_states: bool, memory_store: bool, entity_after: bool) -> anyhow::Result<orbital_core::step_replay::StepReport> {
+fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, options: CascadeOptions) -> anyhow::Result<orbital_core::step_replay::StepReport> {
+    let CascadeOptions { live, cost, keep_states, memory_store, entity_after } = options;
     use orbital_core::runtime::{EntitySource, InMemoryEntityCache, RuntimeKernel};
     use orbital_core::step_replay::{play_steps, replay_dispatch, trait_definitions, with_step_config, StepAnswers, StepClock, StepCredentials};
     let steps = steps.as_array().ok_or_else(|| anyhow::anyhow!("--steps must be a JSON array"))?;
@@ -1806,7 +1828,7 @@ impl ProgramHost {
         let (patterns, services) = (file("patterns")?, file("services")?);
         let findings: Vec<orbital_compiler::phases::validation::report::ProgramFinding> = match options.get("findings") {
             None | Some(serde_json::Value::Null) => Vec::new(),
-            Some(list) => orbital_core::json_value::from_json_value(&list)
+            Some(list) => orbital_core::json_value::from_json_value(list)
                 .map_err(|e| failure(format!("{op}: `findings` must be a list of {{ code, path, message, suggestion, severity: \"error\" | \"warning\" }}: {e}")))?,
         };
         if flag("prepare")? {
@@ -1860,7 +1882,8 @@ impl ProgramHost {
             return Err(failure("program/read: `guestPaths` answers with `text: false` and no `output`".to_string()));
         }
         if text_off {
-            return resolved_value_with(path, placements, owners, origin, load_check, hosts, guests, client_dropped, &guest_paths).map_err(|e| failure(format!("program/read: {e}")));
+            let facts = ReadFacts { placements, owners, origin, load_check, hosts, guests, client_dropped, guest_paths: &guest_paths };
+            return resolved_value_with(path, facts).map_err(|e| failure(format!("program/read: {e}")));
         }
         let with_text = inspection.text != Some(false);
         let read = resolved_read(path, output.as_deref())
@@ -2664,7 +2687,7 @@ impl ProgramHost {
         if memory_store && live {
             return Err(failure(format!("{op}: options.store \"memory\" keeps a replay's rows in memory; a live run uses the program's own store")));
         }
-        let report = run_cascade(&path, &source, &steps, live, cost, raw, memory_store, entity_after)
+        let report = run_cascade(&path, &source, &steps, CascadeOptions { live, cost, keep_states: raw, memory_store, entity_after })
         .map_err(|e| failure(format!("{op}: {e}")))?;
         if raw {
             return from_json(serde_json::to_value(report).map_err(|e| failure(format!("{op}: {e}")))?);
@@ -3259,7 +3282,7 @@ orbital O {
         assert_eq!(answer["guests"][0]["missing"], serde_json::json!([]), "{answer}");
         let opened = |env: &[&str]| {
             let paths = [GuestPath { path: lacking.clone(), env: env.iter().map(|n| n.to_string()).collect() }];
-            json(&resolved_value_with(&opener, false, false, false, false, false, false, false, &paths).expect("resolves"))
+            json(&resolved_value_with(&opener, ReadFacts { guest_paths: &paths, ..Default::default() }).expect("resolves"))
         };
         assert_eq!(opened(&["SHARED_NAME"])["guests"][0]["missing"], serde_json::json!([]), "the opener holds the env name passed");
         let refused = opened(&["DROPPED_NAME"]);
@@ -4692,7 +4715,7 @@ orbital O {
         let dir = tempfile::tempdir().expect("tempdir");
         let orb = dir.path().join("program.orb");
         std::fs::write(&orb, json(&program).to_string()).unwrap();
-        let expected = serde_json::to_value(run_cascade(&orb, &orb, &steps, false, false, true, false, true).expect("execute --steps")).unwrap();
+        let expected = serde_json::to_value(run_cascade(&orb, &orb, &steps, CascadeOptions { live: false, cost: false, keep_states: true, memory_store: false, entity_after: true }).expect("execute --steps")).unwrap();
         assert_eq!(answer, expected);
         assert_eq!(answer["success"], true, "{answer}");
     }

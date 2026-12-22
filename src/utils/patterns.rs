@@ -25,10 +25,7 @@ pub(crate) fn load_extra_patterns(
             schema_dir.join("patterns.json"),
             schema_dir.join("design-system/patterns.json"),
         ];
-        match candidates.into_iter().find(|p| p.exists()) {
-            Some(p) => p,
-            None => return None,
-        }
+        candidates.into_iter().find(|p| p.exists())?
     };
 
     // Read and parse patterns.json
