@@ -229,6 +229,7 @@ fn census(schema: &orbital_core::OrbitalSchema, lazy: &[orbital_compiler::phases
 #[test]
 #[ignore = "tool: share rate and refusal reasons of the reference apps, resolved in-process (P-086 R)"]
 fn p_086_r_share_rate() {
+    orbital_cli::register_source_lowerer();
     let root = almadar_root();
     for (name, rel) in REFERENCE_APPS {
         let path = root.join(rel);
@@ -248,4 +249,42 @@ fn p_086_r_share_rate() {
             println!("  {phase} {reason:?} = {n}");
         }
     }
+}
+
+fn stored_program_of(program: &std::path::Path) -> (tempfile::TempDir, serde_json::Value) {
+    let derived = tempfile::TempDir::new().expect("temp dir");
+    assert_eq!(resolve_child(program, derived.path()), serde_json::json!({ "stored": true }), "{}", program.display());
+    let path = walk(derived.path())
+        .into_iter()
+        .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("program-")))
+        .expect("a stored program");
+    let stored = orbital_core::blobs::blob_json(&std::fs::read(&path).expect("reads the stored program")).expect("a stored program reads back");
+    (derived, stored)
+}
+
+#[test]
+#[ignore = "tool: opens the stored program and its linked twin in a kernel and compares every route's page circuit (P-086 R16 Friday guest)"]
+fn p_086_r_stored_and_linked_programs_open_the_same_pages() {
+    let app = std::env::var("P086_R_APP").map(PathBuf::from).unwrap_or_else(|_| almadar_root().join(REFERENCE_APPS[0].1));
+    let (_derived, stored) = stored_program_of(&app);
+    let bound: orbital_core::OrbitalSchema = serde_json::from_value(stored["schema"].clone()).expect("a stored schema reads typed");
+    let mut linked = bound.clone();
+    orbital_core_eval::link::link(&mut linked).expect("the stored program links");
+    let routes: Vec<String> = linked.orbitals.iter().flat_map(|o| o.pages.iter().flatten()).filter_map(|p| match p {
+        orbital_core::schema::PageRef::Inline(page) => Some(page.path.clone()),
+        _ => None,
+    }).collect();
+    println!("routes: {}", routes.len());
+    let as_stored = orbital_core::embed::EmbeddedServer::new(bound).expect("the stored program registers");
+    let as_linked = orbital_core::embed::EmbeddedServer::new(linked).expect("the linked program registers");
+    let mut differing = Vec::new();
+    for route in &routes {
+        let (a, b) = (as_stored.page_circuit(None, Some(route)), as_linked.page_circuit(None, Some(route)));
+        let (a, b) = (serde_json::to_value(a.expect("stored circuit")).unwrap(), serde_json::to_value(b.expect("linked circuit")).unwrap());
+        println!("{route}: stored traits {} / linked traits {}", a["traits"].as_array().map_or(0, Vec::len), b["traits"].as_array().map_or(0, Vec::len));
+        if a != b {
+            differing.push(route.clone());
+        }
+    }
+    assert!(differing.is_empty(), "page circuits differ for: {}", differing.join(", "));
 }

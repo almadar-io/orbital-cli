@@ -180,6 +180,12 @@ fn describe_trait_value(
     reflect::describe(reflect::DescribeTarget::Value(value.clone()), from).map_err(|e| e.to_string())
 }
 
+/// Registers the `.lolo` lowerer the compiler's loader reads imports through, for a caller that resolves in-process.
+pub fn register_source_lowerer() {
+    orbital_compiler::loader::register_source_lowerer(|path, _, _| lower_lolo_file(path));
+    orbital_compiler::phases::reflect::register_trait_describer(describe_trait_value);
+}
+
 #[cfg(test)]
 pub(crate) fn register_describer_for_tests() {
     orbital_compiler::loader::register_source_lowerer(|path, _, _| lower_lolo_file(path));
