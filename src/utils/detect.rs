@@ -600,10 +600,12 @@ pub(crate) fn typed_parse_error_to_json(
                 field: None,
             }.placed(Some(crate::source_position(span, true)))]
         }
-        TypedParseError::Lolo(LoloError::Lower {
-            path,
-            inner: LowerError::Type(te),
-        }) => {
+        TypedParseError::Lolo(LoloError::Lower { path, inner })
+            if matches!(inner.as_ref(), LowerError::Type(_)) =>
+        {
+            let LowerError::Type(te) = inner.as_ref() else {
+                unreachable!("guard matched Type")
+            };
             let span = te.span();
             let path_loc = format!("{path}:{}:{}", span.line, span.col);
             let (code, suggestion) = match te {

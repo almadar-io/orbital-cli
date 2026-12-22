@@ -1445,7 +1445,7 @@ mod tests {
         let held = orbital_core::alloc_meter::thread_held().live - before;
         orbital_core::alloc_meter::set_metering(false);
         let mut walk = orbital_core::held::HeldBytes::default();
-        walk.serialized(back.schema());
+        walk.serialized(back.schema()).unwrap();
         assert!(walk.bytes() * 3 < held as u64, "control: the serialized length ({}) is far under the heap ({held})", walk.bytes());
         assert_eq!(resolved_entry_bytes(&back), held as u64, "the cache counts what the program holds");
     }
