@@ -148,11 +148,11 @@ mod recorded_schedule {
             assert_eq!(outcomes.len(), 1, "{entry:?} stepped one trait natively: {outcomes:?}");
             let (trait_name, step) = &outcomes[0];
             let owner = &owners[0];
-            let outcome = json!([{ "trait": trait_name, "event": entry.event.clone().expect("a named dispatch"), "from": step.previous_state, "to": step.new_state,
+            let outcome = json!([{ "trait": trait_name, "event": entry.event().expect("a named dispatch"), "from": step.previous_state, "to": step.new_state,
                 "fired": step.executed, "owner": owner.class, "ownerId": owner.id, "crossing": owner.crossing }]);
             emits.push(json!({ "event": "KERNEL_RUN" }));
             emits.push(json!({ "event": "KERNEL_DISPATCHED", "payload": { "outcomes": outcome } }));
-            ran_payload.push(json!({ "owner": entry.process, "kind": entry.message, "outcomes": outcome }));
+            ran_payload.push(json!({ "owner": entry.process, "kind": entry.message(), "outcomes": outcome }));
         }
         emits.push(json!({ "event": "KERNEL_SCHEDULED", "payload": { "ran": ran_payload, "missed": [], "mail": [] } }));
         let owners: Vec<&str> = ran.iter().map(|(entry, _, _)| entry.process.as_str()).collect();

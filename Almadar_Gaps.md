@@ -7,7 +7,13 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 - **Codes:** new gaps use this repo's prefix `G-ORBITAL-CLI-`. Take the "Next code" below, then bump it in the same edit. Codes are never reused or renamed.
 - **Close by deleting.** Remove the entry in the same commit as the fix.
 
-Next code: `G-ORBITAL-CLI-015`
+Next code: `G-ORBITAL-CLI-016`
+
+- **G-ORBITAL-CLI-015** [mechanical] — `cargo test -p orbital-cli` does not finish green (12-22, reported as timed out). The log holds 96 `error: Unrecognized option: 'toolchain'` lines from the unit target: `resolved_by_child` (`src/commands/dev.rs`) spawns `std::env::current_exe()` with `__resolve <path> --toolchain <key>`, and it is the only `--toolchain` spawner in `src/`, so under the test harness the child is the test binary, which rejects the flag (inferred from the code, not traced). Two `it` tests fail, `native_shell_mixed_resolved_schema::frontend_ios_output_contains_resolved_schema_json` and `frontend_android_output_contains_resolved_schema_json`; their cause is not established (the log ends before the failure output). Owner: orbital-cli. Reproduce: `cargo test -p orbital-cli`. Prevention rung: (3) a unit test that the child resolve names the `orb` binary, not the current test harness.
+  Severity: medium.
+  Root cause: periphery.
+  Evidence: observed.
+  Validate-preventable: no.
 
 - **G-ORBITAL-CLI-014** [mechanical] — `behavior/resolve` silently ignores every override that `behavior/apply` takes (config, listens, linked entity): the answer is the atom unchanged and nothing says so. Owner: `src/commands/program_host.rs` (~2097). Found 2026-12-22 composing std-dev-personas in std-guest-session, which sets the collection and listens on the answer as data instead. Reproduce: resolve a behavior with a `listens` override and read the answer. Fix: honour the overrides or refuse them by name. Prevention rung: none (host answer).
   Severity: medium.
