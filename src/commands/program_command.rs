@@ -466,12 +466,14 @@ pub(crate) fn run_handoff(answer: CommandAnswer) -> anyhow::Result<()> {
     let runtime = orbital_shell_rust::host::boot::boot_app(
         schema,
         Path::new(app),
-        host,
         &std::env::vars().collect(),
         false,
-        unconnected_session_expiry,
-        islands_cache_dir(),
-        rows,
+        orbital_shell_rust::host::boot::ServedApp {
+            port: host,
+            unconnected_session_expiry,
+            compile_islands: islands_cache_dir(),
+            rows,
+        },
     )?;
     orbital_shell_rust::host::run::mount_init(
         &runtime,

@@ -1188,16 +1188,15 @@ fn write_declared_boot_loader(path: &Path, source: &Path, output: &Path, web_cli
     let target = crate::utils::desktop::target().map_err(|e| failure(format!("{op}: the declared boot loader: {e}")))?;
     let slots = orbital_core::client::render_probe::played_render_facts(
         &schema,
-        &trait_name,
-        &initial,
-        None,
-        None,
-        "INIT",
-        orbital_core::Value::Null,
+        orbital_core::client::render_probe::PlayedRequest {
+            trait_name: &trait_name,
+            from: &initial,
+            event: "INIT",
+            payload: orbital_core::Value::Null,
+            seed: orbital_core::client::render_probe::StepSeed { locale, ..Default::default() },
+        },
         &target,
         true,
-        &[],
-        locale,
         |s, _| orbital_core::client::render_probe::probe_kernel(s),
     )
     .map_err(|e| failure(format!("{op}: the declared boot loader {trait_name}: {e}")))?;
@@ -2714,16 +2713,19 @@ impl ProgramHost {
             for step in &mut played {
                 let slots = orbital_core::client::render_probe::played_render_facts(
                     schema,
-                    &step.trait_name,
-                    &step.from,
-                    step.seeds.entity.as_ref(),
-                    step.seeds.identity.as_ref().and_then(Option::as_ref),
-                    &step.event,
-                    step.payload.clone(),
+                    orbital_core::client::render_probe::PlayedRequest {
+                        trait_name: &step.trait_name,
+                        from: &step.from,
+                        event: &step.event,
+                        payload: step.payload.clone(),
+                        seed: orbital_core::client::render_probe::StepSeed {
+                            entity: step.seeds.entity.as_ref(),
+                            identity: step.seeds.identity.as_ref().and_then(Option::as_ref),
+                            ..Default::default()
+                        },
+                    },
                     target,
                     render_props,
-                    &[],
-                    None,
                     |s, _| orbital_core::client::render_probe::probe_kernel(s),
                 )
                 .map_err(|e| failure(format!("{op}: render: {e}")))?;
