@@ -1643,7 +1643,7 @@ struct CascadeOptions {
 fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, options: CascadeOptions) -> anyhow::Result<orbital_core::step_replay::StepReport> {
     let CascadeOptions { live, cost, keep_states, memory_store, entity_after } = options;
     use orbital_core::runtime::{EntitySource, InMemoryEntityCache, RuntimeKernel};
-    use orbital_core::step_replay::{play_steps, replay_dispatch, trait_definitions, with_step_config, StepAnswers, StepClock, StepCredentials};
+    use orbital_core::step_replay::{play_steps, replay_dispatch, trait_definitions, with_step_config, ReplayParts, StepAnswers, StepClock, StepCredentials, StepSetup};
     let steps = steps.as_array().ok_or_else(|| anyhow::anyhow!("--steps must be a JSON array"))?;
     let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("Failed to read {}: {e}", path.display()))?;
     let text = with_step_config(&text, steps).map_err(|e| anyhow::anyhow!(e))?.unwrap_or(text);
@@ -1697,7 +1697,8 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, options: C
     if cost && kernel.cost_meter().is_none() {
         tracing::warn!(target: orbital_core::logging::ns::CLI, "program/step: cost was asked but this orb counts no allocations (no counting allocator), so no step carries a cost");
     }
-    play_steps(kernel, &clock, &credentials, &answers, &defs, steps, live, keep_states, entity_after, &mut |trait_name, fire, payload, settle_ms, session| match &live_host {
+    let setup = StepSetup { clock: &clock, credentials: &credentials, answers: &answers, trait_defs: &defs, live, keep_states, record_entity_after: entity_after };
+    play_steps(kernel, &setup, steps, &mut |trait_name, fire, payload, settle_ms, session| match &live_host {
         Some((host, _files)) => {
             let orbital_core::step_replay::StepFire::Event(event) = fire else {
                 return Err("a tick step applies to a replay with no live host only".to_string());
@@ -1708,7 +1709,7 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, options: C
             let completions = host.take_completions();
             played.and_then(|dispatched| orbital_core::step_replay::with_completions(dispatched, completions))
         }
-        None => replay_dispatch(kernel, &credentials, &answers, trait_name, fire, payload, session, cost),
+        None => replay_dispatch(&ReplayParts { kernel, credentials: &credentials, answers: &answers }, trait_name, fire, payload, session, cost),
     })
     .map_err(|refusal| anyhow::anyhow!(refusal.error))
 }
