@@ -236,6 +236,7 @@ fn p_086_r_share_rate() {
         let content = std::fs::read_to_string(&path).expect("reads the program");
         let schema = orbital_cli::parse_schema_auto_typed(&content, &path.display().to_string()).unwrap_or_else(|e| panic!("{name} parses: {}", e.describe()));
         let _ = orbital_core_eval::link::take_refusals();
+        let _ = orbital_core_eval::link::take_materialized();
         let options = orbital_compiler::CompilerOptions::from_env();
         let (resolved, lazy) = orbital_compiler::phases::lazy::resolve_program_with_path(schema, &options, Some(&path)).unwrap_or_else(|e| panic!("{name} resolves: {e}"));
         let refusals = orbital_core_eval::link::take_refusals();
@@ -247,6 +248,11 @@ fn p_086_r_share_rate() {
         histogram.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         for ((phase, reason), n) in histogram {
             println!("  {phase} {reason:?} = {n}");
+        }
+        let mut materialized = orbital_core_eval::link::take_materialized();
+        materialized.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for ((file, line), n) in materialized {
+            println!("  materialized {file}:{line} = {n}");
         }
     }
 }
