@@ -130,35 +130,52 @@ fn resolve_wall(program: &std::path::Path) -> (std::time::Duration, String) {
     let answer = resolve_child(program, derived.path());
     let wall = started.elapsed();
     assert_eq!(answer, serde_json::json!({ "stored": true }), "{}", program.display());
+    let hex = |bytes: &[u8]| Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let linked = std::env::var_os("P086_R_LINK").is_some();
     let mut digests: Vec<String> = walk(derived.path())
         .into_iter()
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("program-")))
-        .map(|p| {
-            let mut stored = orbital_core::blobs::blob_json(&std::fs::read(&p).expect("reads the stored program")).expect("a stored program reads back with its `$def` references expanded");
-            if std::env::var_os("P086_R_LINK").is_some() {
-                stored = linked_stored(stored);
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .filter_map(|p| {
+            let program = p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("program-"));
+            if !program && !linked {
+                return None;
             }
-            Sha256::digest(serde_json::to_vec(&serde_json::json!([stored["schema"], stored["lazy"]])).expect("serializes"))
+            let stored = orbital_core::blobs::blob_json(&std::fs::read(&p).expect("reads the stored file")).expect("a stored file reads back with its `$def` references expanded");
+            Some(match (program, linked) {
+                (true, false) => hex(&serde_json::to_vec(&serde_json::json!([stored["schema"], stored["lazy"]])).expect("serializes")),
+                (true, true) => linked_program(stored, &hex),
+                (false, _) => linked_part(stored, &hex),
+            })
         })
-        .map(|d| d.iter().map(|b| format!("{b:02x}")).collect::<String>())
         .collect();
     digests.sort();
     (wall, digests.join("+"))
 }
 
-/// The stored program with every bound use linked, so the digest compares to a program stored before R16.
-fn linked_stored(mut stored: serde_json::Value) -> serde_json::Value {
-    fn link_part(mut part: orbital_compiler::phases::lazy::ResolvedLazy) -> orbital_compiler::phases::lazy::ResolvedLazy {
-        orbital_core_eval::link::link(&mut part.schema).expect("a stored lazy part links");
-        part.lazy = part.lazy.into_iter().map(link_part).collect();
-        part
-    }
+/// A stored lazy entry without its storage key: the key hashes the stored form, which sharing changes by design.
+fn unkeyed(lazy: &serde_json::Value) -> serde_json::Value {
+    serde_json::Value::Array(
+        lazy.as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| serde_json::json!({ "orbital": entry["orbital"], "orb_ref": entry["orb_ref"], "lazy": unkeyed(&entry["lazy"]) }))
+            .collect(),
+    )
+}
+
+/// The digest of a stored program with every bound use linked: content, whatever form its uses are stored in.
+fn linked_program(mut stored: serde_json::Value, hex: &dyn Fn(&[u8]) -> String) -> String {
     let mut schema: orbital_core::OrbitalSchema = serde_json::from_value(stored["schema"].take()).expect("a stored schema reads typed");
     orbital_core_eval::link::link(&mut schema).expect("a stored program links");
-    stored["schema"] = serde_json::to_value(&schema).expect("serializes");
-    let lazy: Vec<orbital_compiler::phases::lazy::ResolvedLazy> = serde_json::from_value(stored["lazy"].take()).expect("stored lazy parts read typed");
-    stored["lazy"] = serde_json::to_value(lazy.into_iter().map(link_part).collect::<Vec<_>>()).expect("serializes");
-    stored
+    format!("main:{}", hex(&serde_json::to_vec(&serde_json::json!([schema, unkeyed(&stored["lazy"])])).expect("serializes")))
+}
+
+/// The digest of a stored lazy part, linked, named by where it is written.
+fn linked_part(stored: serde_json::Value, hex: &dyn Fn(&[u8]) -> String) -> String {
+    let part = &stored["resolved"];
+    let mut schema: orbital_core::OrbitalSchema = serde_json::from_value(part["schema"].clone()).expect("a stored lazy part reads typed");
+    orbital_core_eval::link::link(&mut schema).expect("a stored lazy part links");
+    format!("{}:{}", part["orb_ref"].as_str().expect("a part names its file"), hex(&serde_json::to_vec(&serde_json::json!([schema, unkeyed(&part["lazy"])])).expect("serializes")))
 }
 
 #[test]
@@ -183,6 +200,14 @@ fn p_086_r_resolved_program_digests() {
         .filter(|line| !baseline.lines().any(|b| b == line.as_str()))
         .map(|line| line.split(' ').next().unwrap_or(line))
         .collect();
+    for line in lines.iter().filter(|line| changed.iter().any(|app| line.starts_with(&format!("{app} ")))) {
+        let (app, parts) = line.split_once(' ').unwrap_or((line, ""));
+        let before = baseline.lines().find_map(|b| b.strip_prefix(&format!("{app} "))).unwrap_or_default();
+        let named = |part: &str| part.rsplit_once(':').map(|(name, _)| name.to_string()).unwrap_or_default();
+        for part in parts.split('+').filter(|part| !before.split('+').any(|b| b == *part)) {
+            println!("{app}: part differs: {}", named(part));
+        }
+    }
     assert!(changed.is_empty(), "resolved program digest changed for: {}", changed.join(", "));
 }
 
