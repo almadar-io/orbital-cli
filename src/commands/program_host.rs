@@ -440,7 +440,7 @@ pub(crate) fn resolved_value_with(path: &Path, placements: bool, owners: bool, o
         .map(|(orbital, child)| Value::object(orbital_core::ValueMap::from_iter([("orbital".into(), orbital), ("program".into(), child)])))
         .collect::<Vec<_>>();
     let named_guests = if guests || !guest_paths.is_empty() { Some(guests_fact(path, resolved, &program, guests, guest_paths)?) } else { None };
-    let dropped = client_dropped.then(|| client_dropped_fact(&program));
+    let dropped = client_dropped.then(|| client_dropped_fact(&program)).transpose()?;
     let hosts_orbitals = hosts.then(|| program.get("orbitals").cloned().unwrap_or_else(|| Value::array(Vec::new())));
     let mut answer = orbital_core::ValueMap::from_iter([("program".into(), program), ("lazy".into(), Value::array(lazy))]);
     if let Some(placed) = placed {
@@ -587,8 +587,8 @@ fn shell_hosts_fact(targets: Option<&[orbital_core::client_hosts::ClientHost]>, 
 
 /// Every trait a page of the program lists that the client program drops with its orbital: `[{ page, orbital, trait }]`,
 /// from `runs_on::client_program` itself, so the build the client gets and the check agree.
-fn client_dropped_fact(program: &Value) -> Value {
-    let kept = orbital_core::effects::runs_on::client_program(program.clone());
+fn client_dropped_fact(program: &Value) -> serde_json::Result<Value> {
+    let kept = orbital_core::effects::runs_on::client_program(program.clone())?;
     let names = |orbitals: Option<&Value>| -> std::collections::BTreeSet<String> {
         orbitals
             .and_then(Value::as_boxed_list)
@@ -625,7 +625,7 @@ fn client_dropped_fact(program: &Value) -> Value {
             }
         }
     }
-    Value::array(dropped)
+    Ok(Value::array(dropped))
 }
 
 /// The owners fact of `schema` as the kernel computes it, from a kernel the program is only registered in.
@@ -2258,7 +2258,7 @@ fn resolved_behavior_program(path: &Path, behavior: &str, split_pages: bool) -> 
     let mut linked = entry.schema().clone();
     orbital_core_eval::link::link(&mut linked).map_err(|e| anyhow::anyhow!("behavior/resolve: {e}"))?;
     let mut program = orbital_core::value_serialize::to_value(&linked)?;
-    with_client_metadata(&mut program);
+    with_client_metadata(&mut program)?;
     if let (false, Some(fields)) = (!entry.has_lazy(), program.as_object_mut()) {
         let mut source = orbital_core::ValueMap::from_iter([("behavior".into(), Value::String(behavior.into()))]);
         if split_pages {
@@ -2298,15 +2298,16 @@ fn resolved_lazy_program(path: &Path, file: &str, split_pages: bool) -> Result<V
 
 /// A resolved program is mounted by a browser kernel, which has no installed core: it carries the client metadata
 /// (`orbital_core::effects::runs_on::client_program_metadata`) beside whatever `_metadata` it already has.
-fn with_client_metadata(program: &mut Value) {
-    let metadata = orbital_core::effects::runs_on::client_program_metadata(program.get("orbitals").unwrap_or(&Value::Null));
+fn with_client_metadata(program: &mut Value) -> serde_json::Result<()> {
+    let metadata = orbital_core::effects::runs_on::client_program_metadata(program.get("orbitals").unwrap_or(&Value::Null))?;
     let Some(root) = program.as_object_mut() else {
-        return;
+        return Ok(());
     };
     let slot = root.entry("_metadata".into()).or_insert_with(|| Value::object(orbital_core::ValueMap::default()));
     if let Some(existing) = slot.as_object_mut() {
         existing.extend(metadata);
     }
+    Ok(())
 }
 
 /// `importsOf`: each `uses` of the program's orbitals as `(behavior, specifier)`, once per behavior, the behavior
@@ -5082,7 +5083,7 @@ orbital O {
         assert!(metadata.get("dispatchFacts").is_some(), "{metadata}");
         assert_eq!(
             metadata.as_object().unwrap().iter().filter(|(k, _)| ["operatorSites", "dispatchFacts", "protocols"].contains(&k.as_str())).count(),
-            orbital_core::effects::runs_on::client_program_metadata(&from_json(resolved["orbitals"].clone()).unwrap()).len(),
+            orbital_core::effects::runs_on::client_program_metadata(&from_json(resolved["orbitals"].clone()).unwrap()).expect("metadata").len(),
             "the same metadata the served client program carries"
         );
     }
@@ -5090,7 +5091,7 @@ orbital O {
     #[test]
     fn edge_a_resolved_program_keeps_the_metadata_it_already_carries() {
         let mut program = from_json(serde_json::json!({ "name": "P", "orbitals": [], "_metadata": { "provenance": "kept" } })).unwrap();
-        with_client_metadata(&mut program);
+        with_client_metadata(&mut program).expect("client metadata");
         let program = json(&program);
         assert_eq!(program["_metadata"]["provenance"], "kept");
         assert!(program["_metadata"].get("protocols").is_some());
