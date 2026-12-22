@@ -136,10 +136,11 @@ mod recorded_schedule {
     /// A goldens case for std-kernel-dispatch: the native kernel's mail (each session's messages in the order they were
     /// sent), the owners in the order the native schedule ran them, and each run expected to step as it stepped natively.
     fn replay_case(program_step: &Json, ran: &[(RecordedEntry, DispatchOutcomes, Vec<OutcomeOwner>)]) -> Json {
-        let mut mail = Vec::new();
+        let mut posts = Vec::new();
         for (seq, session) in ["s1", "s2", "s3", "s1"].iter().enumerate() {
-            mail.push(json!({ "seq": seq, "owner": format!("session:{session}"), "kind": "dispatch", "items": [{ "trait": "Ticker", "event": "STOP",
-                "payload": {}, "seen": {}, "at": -1, "seed": true, "row": "", "completion": false, "src": "", "session": session, "asker": format!("u-{session}") }] }));
+            let owner = format!("session:{session}");
+            posts.push(json!({ "id": owner, "trait": "Ticker", "event": "STOP", "payload": { "seq": seq, "owner": owner, "kind": "dispatch", "items": [{ "trait": "Ticker", "event": "STOP",
+                "payload": {}, "seen": {}, "at": -1, "seed": true, "row": "", "completion": false, "src": "", "session": session, "asker": format!("u-{session}") }] } }));
         }
         let mut emits = Vec::new();
         let mut ran_payload = Vec::new();
@@ -157,7 +158,8 @@ mod recorded_schedule {
         let owners: Vec<&str> = ran.iter().map(|(entry, _, _)| entry.process.as_str()).collect();
         json!({ "id": "a-schedule-the-native-kernel-recorded-replays-to-the-same-outcomes", "steps": [
             program_step,
-            { "trait": "KernelDispatch", "event": "KERNEL_SCHEDULE", "payload": { "owners": owners }, "entity": { "mail": mail, "mailSeq": 4 },
+            { "trait": "KernelProcess", "event": "PROCESS_POST_MANY", "payload": { "guest": "guest-1", "posts": posts } },
+            { "trait": "KernelDispatch", "event": "KERNEL_SCHEDULE", "payload": { "owners": owners },
               "expect": { "neverEmits": ["KERNEL_FAILED"], "emits": emits } }
         ] })
     }
