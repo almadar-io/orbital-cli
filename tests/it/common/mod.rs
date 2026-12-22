@@ -2,8 +2,27 @@
 //! or emits first builds the current shell programs (and `orb-desktop`) into
 //! orb's directory.
 
+use orbital_core_runtime::kernel::{Answering, RuntimeKernel};
+use orbital_core_runtime::os_host::completion::CompletionAnswerer;
+use orbital_core_runtime::resumable::{IoAnswer, IoRequest, LaterDone};
 use std::path::PathBuf;
-use std::sync::Once;
+use std::sync::{Arc, Once};
+
+struct Answers<F>(F);
+
+impl<F: Fn(&Answering, &IoRequest) -> IoAnswer + Send + Sync> CompletionAnswerer for Answers<F> {
+    fn answer(&self, ask: &Answering, request: &IoRequest) -> IoAnswer {
+        (self.0)(ask, request)
+    }
+
+    fn start_later(&self, _: &RuntimeKernel, ask: &Answering, request: &IoRequest, done: LaterDone) {
+        done(self.answer(ask, request));
+    }
+}
+
+pub fn answers<F: Fn(&Answering, &IoRequest) -> IoAnswer + Send + Sync + 'static>(answer: F) -> Arc<dyn CompletionAnswerer> {
+    Arc::new(Answers(answer))
+}
 
 const SHELLS: &[&str] = &["typescript", "rust", "android", "ios", "chrome"];
 
