@@ -106,7 +106,7 @@ mod recorded_schedule {
         let handles = Arc::new(OsHandles::default());
         handles.completions.set_sink(Arc::new(KernelCompletionSink::new(
             kernel.clone(),
-            Arc::new(move |_: &_, request: &IoRequest| BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request)),
+            crate::common::answers(move |_: &_, request: &IoRequest| BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request)),
             Arc::new(|_: &_, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {}),
         )));
         assert!(kernel.start_owners(), "the program's owners are served");
