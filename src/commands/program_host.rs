@@ -2740,7 +2740,7 @@ impl ProgramHost {
                     orbital_core::client::render_probe::PlayedRequest {
                         trait_name: &step.trait_name,
                         from: &step.from,
-                        event: &step.event,
+                        event: step.event(),
                         payload: step.payload.clone(),
                         seed: orbital_core::client::render_probe::StepSeed {
                             entity: step.seeds.entity.as_ref(),

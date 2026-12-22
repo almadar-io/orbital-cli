@@ -8,7 +8,7 @@
 //! both tests are `#[ignore]`d for a standalone orbital-rust checkout and
 //! run explicitly here.
 
-use orbital_core::json_value::from_json_str;
+use orbital_core::schema::parse_schema;
 use crate::common;
 
 use orbital_core::schema::TraitReference;
@@ -106,15 +106,15 @@ fn ios_compile_embeds_resolved_schema_resource() {
     let _ = std::fs::remove_dir_all(&out_dir);
     compile_native("ios", &out_dir);
 
-    let resource = out_dir.join("Sources/OrbitalApp/Resources/resolved_schema.json");
+    let resource = out_dir.join("program.orb");
     assert!(
         resource.is_file(),
-        "expected resolved_schema.json at {}",
+        "expected program.orb at {}",
         resource.display()
     );
     let content = std::fs::read_to_string(&resource).unwrap();
     let schema: orbital_core::OrbitalSchema =
-        from_json_str(&content).expect("resolved_schema.json is not a valid OrbitalSchema");
+        parse_schema(&content).expect("program.orb is not a valid OrbitalSchema");
     assert_fully_resolved(&schema);
 
     let _ = std::fs::remove_dir_all(&out_dir);
@@ -132,15 +132,15 @@ fn android_compile_embeds_resolved_schema_resource() {
     let _ = std::fs::remove_dir_all(&out_dir);
     compile_native("android", &out_dir);
 
-    let resource = out_dir.join("app/src/main/assets/resolved_schema.json");
+    let resource = out_dir.join("app/src/main/assets/program.orb");
     assert!(
         resource.is_file(),
-        "expected resolved_schema.json at {}",
+        "expected program.orb at {}",
         resource.display()
     );
     let content = std::fs::read_to_string(&resource).unwrap();
     let schema: orbital_core::OrbitalSchema =
-        from_json_str(&content).expect("resolved_schema.json is not a valid OrbitalSchema");
+        parse_schema(&content).expect("program.orb is not a valid OrbitalSchema");
     assert_fully_resolved(&schema);
 
     let _ = std::fs::remove_dir_all(&out_dir);
