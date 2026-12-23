@@ -6596,6 +6596,29 @@ orbital PairOrbital {
     }
 
     #[test]
+    fn step_live_naming_no_session_seeds_and_reads_the_visitor_session() {
+        let program = from_json(serde_json::json!({ "name": "SeedApp",
+            "orbitals": [{ "name": "Seed",
+            "entity": { "name": "S", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "done", "type": "boolean", "default": false }] },
+            "pages": [],
+            "traits": [{ "name": "T", "linkedEntity": "S", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }, { "name": "running" }, { "name": "done" }],
+                "transitions": [
+                    { "from": "idle", "to": "running", "event": "RUN" },
+                    { "from": "running", "to": "done", "event": "WAITED", "effects": [["set", "@entity.done", true]] }
+                ] } }] }] }))
+        .unwrap();
+        let live = from_json(serde_json::json!({ "live": true })).unwrap();
+        let play = |step: serde_json::Value| {
+            json(&ProgramHost.run("program/step", &[program.clone(), from_json(serde_json::json!([step])).unwrap(), live.clone()]).expect("steps"))
+        };
+        let unnamed = play(serde_json::json!({ "orbital": "Seed", "trait": "T", "from": "running", "event": "WAITED", "payload": {} }));
+        assert_eq!(unnamed[0]["result"]["entityAfter"]["done"], true, "{}", unnamed[0]);
+        let named = play(serde_json::json!({ "orbital": "Seed", "trait": "T", "from": "running", "event": "WAITED", "payload": {}, "session": "s1" }));
+        assert_eq!(named[0]["result"]["entityAfter"]["done"], true, "control: a named session: {}", named[0]);
+    }
+
+    #[test]
     fn step_dispatches_with_the_request_identity_bound_to_the_replay_session() {
         let host = ProgramHost;
         let program = from_json(serde_json::json!({ "name": "SeeApp", "orbitals": [{ "name": "See",
