@@ -1261,7 +1261,9 @@ orbital ListenerOrbital {
         orbital_compiler::loader::register_source_lowerer(|path, loader, _| {
             crate::lower_lolo_file(path, loader.reads())
         });
-        let dir = std::env::temp_dir().join(format!("orb-run-{name}-{}", std::process::id()));
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("orb-run-{name}-{}-{call}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("{name}.lolo"));
