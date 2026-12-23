@@ -655,7 +655,7 @@ fn registered_kernel(schema: orbital_core::OrbitalSchema) -> Result<std::sync::A
     let kernel = RuntimeKernel::new(
         orbital_core::RuntimeEnvironment::Server,
         std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
-        { let mut c = orbital_core::KernelConfig::default(); c.load_check = orbital_core::runtime::config::LoadCheck::Off; c },
+        { let mut c = orbital_core::KernelConfig::default(); c.load_check = orbital_core::runtime::config::LoadCheck::Report; c },
     );
     kernel.register_schema(schema)?;
     Ok(kernel)
@@ -3337,6 +3337,21 @@ orbital O {
         assert!(answer["loadCheck"][0]["findings"].as_array().is_some_and(|f| !f.is_empty()), "{answer}");
         assert_eq!(answer["owners"], json(&owners_fact_of(schema).expect("registers")), "the owners fact is still answered");
         assert!(answer["owners"]["traits"].as_array().is_some_and(|t| t.len() == 3), "{answer}");
+    }
+
+    #[test]
+    fn c82_the_register_only_kernel_runs_the_load_check() {
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let found = |name: &str, source: String| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, source).unwrap();
+            let schema = super::super::dev::resolved_file(&file).expect("resolves").schema().clone();
+            let tables = json(&registered_kernel(schema).expect("registers").tables_fact());
+            tables.as_array().unwrap().iter().find(|t| t["table"] == "loadCheckFindings").expect("counted")["entries"].as_f64().unwrap()
+        };
+        assert!(found("flawed.lolo", OWNERS.replacen("id : string!\n  }", "id : string!\n    seenAt : instant! = 0\n  }", 1)) > 0.0);
+        assert_eq!(found("clean.lolo", OWNERS.to_string()), 0.0, "control: a clean program counts nothing");
     }
 
     #[test]
