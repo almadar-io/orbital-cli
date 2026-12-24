@@ -455,6 +455,10 @@ pub(crate) fn run_handoff(answer: CommandAnswer) -> anyhow::Result<()> {
         anyhow::anyhow!("orb-run: server needs orb-app, the resolved app its lazy files sit beside")
     })?;
     let unconnected_session_expiry = session_expiry(header("orb-session-expiry-minutes"))?;
+    if let Some(levels) = header("orb-log-levels") {
+        orbital_core::logging::declare_levels(levels)
+            .map_err(|e| anyhow::anyhow!("orb-run: server: orb-log-levels: {e}"))?;
+    }
     let (body, rows) = handoff_body(body, header("orb-rows"))?;
     let schema: orbital_core::OrbitalSchema = orbital_core::json_value::program_from_json(body.as_bytes())
         .map_err(|e| anyhow::anyhow!("orb-run: server: the body is not a program: {e}"))?;

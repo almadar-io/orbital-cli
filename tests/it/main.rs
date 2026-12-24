@@ -15,6 +15,7 @@ mod relative_lolo_imports;
 mod resolve_catalogs;
 mod resolve_child;
 mod rust_codegen_smoke;
+mod serve_log_levels;
 mod validate_compile_error_json;
 mod validate_diagnostic_spans;
 mod validate_emit_missing_event_name;
