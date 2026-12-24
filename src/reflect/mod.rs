@@ -25,12 +25,36 @@ pub(crate) struct Resolved {
     pub(crate) schema: orbital_core::schema::OrbitalSchema,
 }
 
-/// The behavior a specifier names, without a `.traits.<Trait>` suffix.
+/// The behavior a specifier names, without a `.traits.<Trait>` or `.orbitals.<Orbital>` suffix.
 fn behavior_part(spec: &str) -> &str {
-    match spec.rfind(TRAITS_SEGMENT) {
-        Some(i) if i > 0 => &spec[..i],
-        _ => spec,
+    orbital_core::schema::behavior_value::specifier_member(spec).0
+}
+
+thread_local! {
+    /// `(behavior as the caller wrote it, the file the kernel judged)` for each port call running on this thread.
+    static JUDGED: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `call` with every read of `written` going to `judged`; names derived from `written` are unchanged.
+pub(crate) fn with_judged<T>(written: &str, judged: String, call: impl FnOnce() -> T) -> T {
+    struct Pop;
+    impl Drop for Pop {
+        fn drop(&mut self) {
+            JUDGED.with(|j| j.borrow_mut().pop());
+        }
     }
+    JUDGED.with(|j| j.borrow_mut().push((behavior_part(written).to_string(), judged)));
+    let _pop = Pop;
+    call()
+}
+
+/// The specifier to read for `spec`.
+pub(crate) fn read_specifier(spec: &str) -> String {
+    let (behavior, member) = orbital_core::schema::behavior_value::specifier_member(spec);
+    JUDGED.with(|j| match j.borrow().iter().rev().find(|(written, _)| written == behavior) {
+        Some((_, judged)) => format!("{judged}{member}"),
+        None => spec.to_string(),
+    })
 }
 
 fn loader_for(cwd: PathBuf) -> anyhow::Result<(ExternalOrbitalLoader, Vec<BehaviorPackage>)> {
@@ -69,9 +93,13 @@ pub(crate) fn resolve_from(spec: &str, from: Option<&Path>) -> anyhow::Result<Re
 /// [`resolve_from`] noting every file the load reads on `recorder`, one the caller already holds.
 pub(crate) fn resolve_from_in(spec: &str, from: Option<&Path>, recorder: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<Resolved> {
     let cwd = std::env::current_dir()?;
+    let spec = match from {
+        Some(_) => spec.to_string(),
+        None => read_specifier(spec),
+    };
     let from = from.map(|f| cwd.join(f));
     let packages = crate::commands::program_host::discover_packages(&cwd)?;
-    resolve_kept(&KEPT_LOADS, (cwd, packages, spec.to_string(), from), recorder)
+    resolve_kept(&KEPT_LOADS, (cwd, packages, spec, from), recorder)
 }
 
 fn resolve_kept(kept: &std::sync::Mutex<Vec<KeptLoad>>, key: LoadKey, recorder: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<Resolved> {
@@ -108,7 +136,8 @@ fn resolve_kept(kept: &std::sync::Mutex<Vec<KeptLoad>>, key: LoadKey, recorder: 
 
 /// The source file a behavior specifier resolves to.
 pub(crate) fn behavior_source_path(spec: &str) -> anyhow::Result<PathBuf> {
-    let spec = behavior_part(spec);
+    let spec = read_specifier(behavior_part(spec));
+    let spec = spec.as_str();
     let (mut loader, _) = loader_for(std::env::current_dir()?)?;
     loader.locate(spec, None).map_err(|e| anyhow::anyhow!("cannot resolve `{spec}`: {e}"))
 }
@@ -189,11 +218,17 @@ pub(crate) fn resolve_import(
 
 /// Each orbital's derived expectations for the `.orb` file or behavior `spec` names.
 pub(crate) fn expectations(spec: &str) -> anyhow::Result<Value> {
-    let file = Path::new(spec);
-    let schema: Value = if file.is_file() {
-        orbital_core::json_value::program_from_json(std::fs::read_to_string(file)?.as_bytes()).map_err(|e| anyhow::anyhow!("`{spec}` is not a .orb program: {e}"))?
-    } else {
-        serde_json::to_value(&resolve_from(spec, None)?.schema)?
+    use orbital_core::schema::behavior_value::{specifier_source, SpecifierSource};
+    let spec = read_specifier(spec);
+    let spec = spec.as_str();
+    // Read as written only what the grant gate classifies as a file; anything else is the loader's to find.
+    let file = match specifier_source(spec) {
+        SpecifierSource::File(path) => Some(Path::new(path)).filter(|file| file.is_file()),
+        SpecifierSource::Installed | SpecifierSource::Scoped => None,
+    };
+    let schema: Value = match file {
+        Some(file) => orbital_core::json_value::program_from_json(std::fs::read_to_string(file)?.as_bytes()).map_err(|e| anyhow::anyhow!("`{spec}` is not a .orb program: {e}"))?,
+        None => serde_json::to_value(&resolve_from(spec, None)?.schema)?,
     };
     let loaded: std::cell::RefCell<std::collections::HashMap<String, Option<Value>>> = Default::default();
     let load = |from: &str| -> Option<Value> {
@@ -317,6 +352,28 @@ mod tests {
 
     fn key(dir: &tempfile::TempDir, i: usize) -> LoadKey {
         (dir.path().to_path_buf(), Vec::new(), format!("./p{i}.orb"), None)
+    }
+
+    const EMPTY: &str = r#"{ "name": "P", "orbitals": [] }"#;
+
+    #[test]
+    fn behavior_resolve_expects_a_slash_path_without_a_grant_is_refused() {
+        let cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir_in(&cwd).unwrap();
+        std::fs::write(dir.path().join("app.orb"), EMPTY).unwrap();
+        let slashed = format!("{}/app.orb", dir.path().file_name().unwrap().to_str().unwrap());
+        assert!(expectations(&slashed).is_err(), "no grant judged {slashed}, so it is not read as a file");
+        assert!(expectations(&format!("./{slashed}")).is_ok(), "control: the file spelling reads it");
+    }
+
+    #[test]
+    fn an_ungated_reader_cannot_load_an_absolute_path() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("app.orb"), EMPTY).unwrap();
+        assert!(source(&outside.path().join("app.orb").display().to_string()).is_err());
+        let inside = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        std::fs::write(inside.path().join("app.orb"), EMPTY).unwrap();
+        assert!(source(&inside.path().join("app.orb").display().to_string()).is_ok(), "control: under the working folder");
     }
 
     #[test]

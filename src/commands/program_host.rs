@@ -323,7 +323,7 @@ fn which(spec: &str) -> anyhow::Result<Result<(PathBuf, String), String>> {
     use orbital_compiler::loader::{ExternalOrbitalLoader, LoaderConfig};
     let cwd = std::env::current_dir()?;
     let mut loader = ExternalOrbitalLoader::new(LoaderConfig { packages: discover_packages(&cwd)?, base_path: cwd, ..Default::default() });
-    Ok(loader.resolve_owned(spec).map(|(path, owner)| (path, owner.to_string())).map_err(|e| e.to_string()))
+    Ok(loader.resolve_owned(&reflect::read_specifier(spec)).map(|(path, owner)| (path, owner.to_string())).map_err(|e| e.to_string()))
 }
 
 /// The sidecar fetcher: `ureq`, with the request url (a capability token) never in an error.
@@ -2879,7 +2879,20 @@ impl SubstrateHandler for ProgramHost {
     }
 
     fn run(&self, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure> {
-        let answer = self.run_op(op, args);
+        // The kernel's `judgedPath` is read in place of `behavior`, and is no part of the value answered about.
+        let mut value = match op {
+            "behavior/describe" | "behavior/source" | "behavior/resolve" => args.first().map(to_json).unwrap_or_default(),
+            _ => serde_json::Value::Null,
+        };
+        let judged = value.as_object_mut().and_then(|fields| fields.remove("judgedPath"));
+        let answer = match (judged.as_ref().and_then(serde_json::Value::as_str), value.get("behavior").and_then(serde_json::Value::as_str)) {
+            (Some(judged), Some(written)) => from_json(value.clone()).and_then(|stripped| {
+                let mut args = args.to_vec();
+                args[0] = stripped;
+                reflect::with_judged(written, judged.to_string(), || self.run_op(op, &args))
+            }),
+            _ => self.run_op(op, args),
+        };
         if releases_after(op) {
             release_transients();
         }
