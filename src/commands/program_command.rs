@@ -321,6 +321,7 @@ fn boot_command_program(
     let config = orbital_shell_rust::host::HostConfig {
         substrate: Some(host),
         anchors,
+        halves: orbital_core::runtime::config::ProgramHalves::Whole,
         ..orbital_shell_rust::host::HostConfig::default()
     };
     orbital_shell_rust::host::boot::boot_file_with(
@@ -404,6 +405,7 @@ pub(crate) fn boot_run(
     let config = orbital_shell_rust::host::HostConfig {
         substrate: Some(host),
         compile_islands: islands_cache_dir(),
+        halves: orbital_core::runtime::config::ProgramHalves::Whole,
         ..orbital_shell_rust::host::HostConfig::default()
     };
     let runtime = orbital_shell_rust::host::boot::boot_file_with(

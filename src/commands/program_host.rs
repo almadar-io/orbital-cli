@@ -655,7 +655,7 @@ fn registered_kernel(schema: orbital_core::OrbitalSchema) -> Result<std::sync::A
     let kernel = RuntimeKernel::new(
         orbital_core::RuntimeEnvironment::Server,
         std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
-        { let mut c = orbital_core::KernelConfig::default(); c.load_check = orbital_core::runtime::config::LoadCheck::Report; c },
+        { let mut c = orbital_core::KernelConfig::default(); c.load_check = orbital_core::runtime::config::LoadCheck::Report; c.halves = orbital_core::runtime::config::ProgramHalves::Whole; c },
     );
     kernel.register_schema(schema)?;
     Ok(kernel)
@@ -1244,9 +1244,11 @@ fn write_declared_boot_loader(path: &Path, source: &Path, output: &Path, web_cli
 }
 
 /// The program's declared boot loader (`boot-loader.html`, drawn by the shell's own LoadingState) and declared title
-/// (`boot-title.txt`, its `site.name`), written beside its runtime files, are put into every page of the web client, so the
-/// box's first byte already paints the loader under the program's own title (G-CROSS-1056). A program that declares
-/// neither has no such files and its pages stay as built.
+/// (`boot-title.txt`, its `site.name`), written beside its runtime files, are put into the pages of the web client, so the
+/// box's first byte already paints the loader under the program's own title (G-CROSS-1056). The loader goes into the pages
+/// that mount the client (they hold its root element); a page that mounts nothing, such as `native-sign-in.html`, has no
+/// client to lift it and keeps its body. A declared loader that no page took is refused. A program that declares neither
+/// has no such files and its pages stay as built.
 fn page_with_declared_loader(target: &Path) -> Result<(), String> {
     let loader_file = target.join("boot-loader.html");
     let title_file = target.join("boot-title.txt");
@@ -1257,6 +1259,7 @@ fn page_with_declared_loader(target: &Path) -> Result<(), String> {
     if loader.is_none() && title.is_none() {
         return Ok(());
     }
+    let mut took = 0;
     for entry in std::fs::read_dir(target).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
         if path.extension().is_some_and(|ext| ext == "html") && path != loader_file {
@@ -1264,11 +1267,15 @@ fn page_with_declared_loader(target: &Path) -> Result<(), String> {
             if let Some(title) = &title {
                 page = html_with_declared_title(&page, title.trim());
             }
-            if let Some(loader) = &loader {
+            if let Some(loader) = loader.as_ref().filter(|_| page.contains(CLIENT_ROOT)) {
                 page = html_with_declared_loader(&page, loader).map_err(|e| format!("{}: {e}", path.display()))?;
+                took += 1;
             }
             std::fs::write(&path, page).map_err(|e| format!("{}: {e}", path.display()))?;
         }
+    }
+    if loader.is_some() && took == 0 {
+        return Err(format!("{}: no page holds {CLIENT_ROOT} to put the declared loader before", target.display()));
     }
     if title_file.is_file() {
         std::fs::remove_file(&title_file).map_err(|e| format!("{}: {e}", title_file.display()))?;
@@ -1283,11 +1290,13 @@ fn html_with_declared_title(html: &str, title: &str) -> String {
     format!("{}<title>{text}{}", &html[..open], &html[close..])
 }
 
+/// The element the web client mounts into: a page that holds it is one the client renders.
+const CLIENT_ROOT: &str = "<div id=\"root\">";
+
 /// `html` with `loader` just before its `<div id="root">`, outside the element the client mounts into, so the client's
 /// first render leaves it standing until the live loader arrives.
 fn html_with_declared_loader(html: &str, loader: &str) -> Result<String, String> {
-    const ROOT: &str = "<div id=\"root\">";
-    let at = html.find(ROOT).ok_or_else(|| format!("it has no {ROOT} to put the declared loader before"))?;
+    let at = html.find(CLIENT_ROOT).ok_or_else(|| format!("it has no {CLIENT_ROOT} to put the declared loader before"))?;
     Ok(format!("{}{}{}", &html[..at], loader.trim(), &html[at..]))
 }
 
@@ -1660,6 +1669,7 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, options: C
         let config = orbital_shell_rust::host::HostConfig {
             substrate: Some(orbital_shell_rust::host::SubstratePort(std::sync::Arc::new(ProgramHost))),
             clock: Some(clock.dispatch_clock()),
+            halves: orbital_core::runtime::config::ProgramHalves::Whole,
             ..orbital_shell_rust::host::HostConfig::default()
         };
         let host = orbital_shell_rust::host::boot::boot_file_with(&files.path(), &std::env::vars().collect(), false, config)?;
@@ -1675,7 +1685,7 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, options: C
             replay_kernel = RuntimeKernel::new(
                 orbital_core::RuntimeEnvironment::Server,
                 std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
-                { let mut c = orbital_core::KernelConfig::default(); c.clock = Some(clock.dispatch_clock()); c.test_hosts = true; c },
+                { let mut c = orbital_core::KernelConfig::default(); c.clock = Some(clock.dispatch_clock()); c.test_hosts = true; c.halves = orbital_core::runtime::config::ProgramHalves::Whole; c },
             );
             replay_kernel.set_os_anchors(orbital_core::runtime::os_host::OsAnchors::of_process());
             if !lazy.is_empty() {
@@ -4523,6 +4533,19 @@ orbital O {
         let copied = copy_web_client(Some(&built), out.path(), None).expect("copies");
         assert_eq!(std::fs::read_to_string(copied.join("index.html")).unwrap(), "<html><div id=\"root\"></div></html>");
         assert!(html_with_declared_loader("<html></html>", "<div></div>").is_err());
+    }
+
+    #[test]
+    fn the_declared_loader_goes_into_the_pages_that_mount_the_client_and_no_other() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("boot-loader.html"), "<div data-orb-loader></div>").unwrap();
+        std::fs::write(dir.path().join("index.html"), "<html><div id=\"root\"></div></html>").unwrap();
+        std::fs::write(dir.path().join("native-sign-in.html"), "<html><p>signed in</p></html>").unwrap();
+        page_with_declared_loader(dir.path()).expect("a page with no root is no reason to refuse");
+        assert_eq!(std::fs::read_to_string(dir.path().join("index.html")).unwrap(), "<html><div data-orb-loader></div><div id=\"root\"></div></html>");
+        assert_eq!(std::fs::read_to_string(dir.path().join("native-sign-in.html")).unwrap(), "<html><p>signed in</p></html>", "a page that mounts nothing keeps its body");
+        std::fs::remove_file(dir.path().join("index.html")).unwrap();
+        assert!(page_with_declared_loader(dir.path()).is_err(), "control: a declared loader that no page took is refused");
     }
 
     #[cfg(unix)]
