@@ -7,7 +7,13 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 - **Codes:** new gaps use this repo's prefix `G-ORBITAL-CLI-`. Take the "Next code" below, then bump it in the same edit. Codes are never reused or renamed.
 - **Close by deleting.** Remove the entry in the same commit as the fix.
 
-Next code: `G-ORBITAL-CLI-016`
+Next code: `G-ORBITAL-CLI-017`
+
+- **G-ORBITAL-CLI-016** [mechanical] — A stuck `orb __generate` compile child looks like a dead server: `program_host.rs` `eval_generate` -> `generate_in_child` waits with no deadline and no log. Owner: orbital-cli. Symptom: the launchpad restart sat at 0% CPU with no port for 5+ minutes (once, machine load 108, sample checked). Reproduction: not reproduced. Prevention rung: none in validate; a test with a child that never answers.
+  Pillar: 2. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
 
 - **G-ORBITAL-CLI-015** [mechanical] — `cargo test -p orbital-cli` does not finish green (12-22, reported as timed out). The log holds 96 `error: Unrecognized option: 'toolchain'` lines from the unit target: `resolved_by_child` (`src/commands/dev.rs`) spawns `std::env::current_exe()` with `__resolve <path> --toolchain <key>`, and it is the only `--toolchain` spawner in `src/`, so under the test harness the child is the test binary, which rejects the flag (inferred from the code, not traced). Two `it` tests fail, `native_shell_mixed_resolved_schema::frontend_ios_output_contains_resolved_schema_json` and `frontend_android_output_contains_resolved_schema_json`; their cause is not established (the log ends before the failure output). Owner: orbital-cli. Reproduce: `cargo test -p orbital-cli`. Prevention rung: (3) a unit test that the child resolve names the `orb` binary, not the current test harness.
   - A later `cargo test -p orbital-cli` run printed "error: Unrecognized option: 'toolchain'" about 95 times from child processes while tests passed; which test spawns it was not identified.

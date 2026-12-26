@@ -1248,24 +1248,33 @@ fn write_declared_boot_loader(path: &Path, source: &Path, output: &Path, web_cli
 /// box's first byte already paints the loader under the program's own title (G-CROSS-1056). The loader goes into the pages
 /// that mount the client (they hold its root element); a page that mounts nothing, such as `native-sign-in.html`, has no
 /// client to lift it and keeps its body. A declared loader that no page took is refused. A program that declares neither
-/// has no such files and its pages stay as built.
+/// has no such files and its pages stay as built. The theme's font preloads (`font-preload.html`) go into the head of
+/// the same mounting pages.
 fn page_with_declared_loader(target: &Path) -> Result<(), String> {
+    let preload_file = target.join("font-preload.html");
     let loader_file = target.join("boot-loader.html");
     let title_file = target.join("boot-title.txt");
     let read = |file: &Path| -> Result<Option<String>, String> {
         file.is_file().then(|| std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))).transpose()
     };
     let (loader, title) = (read(&loader_file)?, read(&title_file)?);
-    if loader.is_none() && title.is_none() {
+    let preload = read(&preload_file)?.filter(|links| !links.is_empty());
+    if loader.is_none() && title.is_none() && preload.is_none() {
         return Ok(());
     }
     let mut took = 0;
+    let mut preloaded = 0;
     for entry in std::fs::read_dir(target).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
-        if path.extension().is_some_and(|ext| ext == "html") && path != loader_file {
+        if path.extension().is_some_and(|ext| ext == "html") && path != loader_file && path != preload_file {
             let mut page = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             if let Some(title) = &title {
                 page = html_with_declared_title(&page, title.trim());
+            }
+            if let Some(links) = preload.as_ref().filter(|_| page.contains(CLIENT_ROOT)) {
+                let at = page.find("</head>").ok_or_else(|| format!("{}: no </head> to put the font preloads before", path.display()))?;
+                page.insert_str(at, links);
+                preloaded += 1;
             }
             if let Some(loader) = loader.as_ref().filter(|_| page.contains(CLIENT_ROOT)) {
                 page = html_with_declared_loader(&page, loader).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1276,6 +1285,9 @@ fn page_with_declared_loader(target: &Path) -> Result<(), String> {
     }
     if loader.is_some() && took == 0 {
         return Err(format!("{}: no page holds {CLIENT_ROOT} to put the declared loader before", target.display()));
+    }
+    if preload.is_some() && preloaded == 0 {
+        return Err(format!("{}: no page holds {CLIENT_ROOT} to put the font preloads in", target.display()));
     }
     if title_file.is_file() {
         std::fs::remove_file(&title_file).map_err(|e| format!("{}: {e}", title_file.display()))?;
@@ -4546,6 +4558,26 @@ orbital O {
         assert_eq!(std::fs::read_to_string(dir.path().join("native-sign-in.html")).unwrap(), "<html><p>signed in</p></html>", "a page that mounts nothing keeps its body");
         std::fs::remove_file(dir.path().join("index.html")).unwrap();
         assert!(page_with_declared_loader(dir.path()).is_err(), "control: a declared loader that no page took is refused");
+    }
+
+    #[test]
+    fn the_theme_font_preloads_go_into_the_head_of_the_pages_that_mount_the_client() {
+        let page = "<html><head></head><div id=\"root\"></div></html>";
+        let other = "<html><head></head><p>signed in</p></html>";
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("font-preload.html"), "<link data-font>").unwrap();
+        std::fs::write(dir.path().join("index.html"), page).unwrap();
+        std::fs::write(dir.path().join("native-sign-in.html"), other).unwrap();
+        page_with_declared_loader(dir.path()).expect("preloads");
+        assert_eq!(std::fs::read_to_string(dir.path().join("index.html")).unwrap(), "<html><head><link data-font></head><div id=\"root\"></div></html>");
+        assert_eq!(std::fs::read_to_string(dir.path().join("native-sign-in.html")).unwrap(), other);
+        std::fs::write(dir.path().join("font-preload.html"), "").unwrap();
+        std::fs::write(dir.path().join("index.html"), page).unwrap();
+        page_with_declared_loader(dir.path()).expect("nothing to preload");
+        assert_eq!(std::fs::read_to_string(dir.path().join("index.html")).unwrap(), page, "control: an empty list changes no page");
+        std::fs::write(dir.path().join("font-preload.html"), "<link data-font>").unwrap();
+        std::fs::write(dir.path().join("headless.html"), "<div id=\"root\"></div>").unwrap();
+        assert!(page_with_declared_loader(dir.path()).is_err(), "a mounting page with no </head> is refused");
     }
 
     #[cfg(unix)]
