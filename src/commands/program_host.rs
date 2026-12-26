@@ -2300,10 +2300,13 @@ impl ProgramHost {
 /// `lazySource` its lazy programs are read from one file at a time (`behavior/resolve { lazy }`, `program/open`).
 fn resolved_behavior_program(path: &Path, behavior: &str, split_pages: bool) -> anyhow::Result<Value> {
     let entry = crate::commands::dev::resolved_file_split(path, split_pages)?;
-    let mut linked = entry.schema().clone();
-    orbital_core_eval::link::link(&mut linked).map_err(|e| anyhow::anyhow!("behavior/resolve: {e}"))?;
-    let mut program = orbital_core::value_serialize::to_value(&linked)?;
-    with_client_metadata(&mut program)?;
+    let mut program = entry.answered(|schema| {
+        let mut linked = schema.clone();
+        orbital_core_eval::link::link(&mut linked).map_err(|e| anyhow::anyhow!("behavior/resolve: {e}"))?;
+        let mut program = orbital_core::value_serialize::to_value(&linked)?;
+        with_client_metadata(&mut program)?;
+        Ok(program)
+    })?;
     if let (false, Some(fields)) = (!entry.has_lazy(), program.as_object_mut()) {
         let mut source = orbital_core::ValueMap::from_iter([("behavior".into(), Value::String(behavior.into()))]);
         if split_pages {
@@ -5195,6 +5198,33 @@ orbital O {
             orbital_core::effects::runs_on::client_program_metadata(&from_json(resolved["orbitals"].clone()).unwrap()).expect("metadata").len(),
             "the same metadata the served client program carries"
         );
+    }
+
+    fn resolved_again(options: serde_json::Value) -> Value {
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
+        let value = from_json(serde_json::json!({ "behavior": "almadar-std/std-retry" })).unwrap();
+        ProgramHost.run("behavior/resolve", &[value, from_json(options).unwrap()]).expect("resolve")
+    }
+
+    fn one_orbitals_list(a: &Value, b: &Value) -> bool {
+        match (a.get("orbitals"), b.get("orbitals")) {
+            (Some(Value::Array(a)), Some(Value::Array(b))) => orbital_core::Shared::ptr_eq(a, b),
+            other => panic!("orbitals are lists, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_behavior_resolved_again_answers_the_value_built_the_first_time() {
+        let first = resolved_again(serde_json::json!({}));
+        let again = resolved_again(serde_json::json!({}));
+        assert!(one_orbitals_list(&first, &again), "one value of one resolved program");
+    }
+
+    #[test]
+    fn control_a_behavior_resolved_with_split_pages_is_its_own_value() {
+        let whole = resolved_again(serde_json::json!({}));
+        let split = resolved_again(serde_json::json!({ "splitPages": true }));
+        assert!(!one_orbitals_list(&whole, &split), "other compiler settings are another program");
     }
 
     #[test]

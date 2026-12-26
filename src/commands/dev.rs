@@ -136,6 +136,8 @@ pub(crate) struct ResolvedEntry {
     diagnostics: Option<orbital_compiler::phases::validation::report::ResolveDiagnostics>,
     /// The heap building this entry kept, counted by the allocator (EXEC-COST-2).
     held: u64,
+    /// The program as `behavior/resolve` answers it, without the `lazySource` each answer names, and the heap it keeps.
+    answered: std::sync::OnceLock<(orbital_core::Value, u64)>,
 }
 
 /// Every trait and orbital reference a program's own resolution resolved, and each imported file's orbitals once.
@@ -165,7 +167,7 @@ impl ResolvedEntry {
         reads: orbital_core::read_set::ReadSet,
     ) -> Self {
         let stored = cache.is_some();
-        ResolvedEntry { schema, lazy: lazy.into_iter().map(|page| LazyPage::of(page, stored)).collect(), cache, reads, read_as_it_is: false, references: None, diagnostics: None, held: 0 }
+        ResolvedEntry { schema, lazy: lazy.into_iter().map(|page| LazyPage::of(page, stored)).collect(), cache, reads, read_as_it_is: false, references: None, diagnostics: None, held: 0, answered: Default::default() }
     }
 
     pub(crate) fn schema(&self) -> &orbital_core::OrbitalSchema {
@@ -182,6 +184,22 @@ impl ResolvedEntry {
 
     pub(crate) fn references(&self) -> Option<&ResolvedReferences> {
         self.references.as_ref()
+    }
+
+    /// The program as a value, built by `build` on the first ask and shared by every later one while this entry lives;
+    /// the bytes it keeps count against the reopen cache.
+    pub(crate) fn answered(
+        self: &std::sync::Arc<Self>,
+        build: impl FnOnce(&orbital_core::OrbitalSchema) -> anyhow::Result<orbital_core::Value>,
+    ) -> anyhow::Result<orbital_core::Value> {
+        if let Some((value, _)) = self.answered.get() {
+            return Ok(value.clone());
+        }
+        let kept = orbital_core::alloc_meter::Kept::start();
+        let value = build(&self.schema)?;
+        let (value, _) = self.answered.get_or_init(|| (value, kept.bytes()));
+        RESOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recount(self);
+        Ok(value.clone())
     }
 
     pub(crate) fn has_lazy(&self) -> bool {
@@ -268,7 +286,7 @@ fn resolved_cache_budget() -> u64 {
 
 /// What a resolved program holds: the heap building it kept, as the allocator counted it.
 fn resolved_entry_bytes(entry: &ResolvedEntry) -> u64 {
-    entry.held
+    entry.held + entry.answered.get().map_or(0, |(_, bytes)| *bytes)
 }
 
 /// The bytes the reopen cache holds now, for the held-bytes read (EXEC-COST-2).
@@ -301,11 +319,21 @@ impl ResolvedCache {
     /// `entry` most recent; the oldest are dropped while the kept programs together hold more than `budget`. The newest
     /// stays however large it is, so a reopen of the last program is always fast.
     fn touch_within(&mut self, entry: &std::sync::Arc<ResolvedEntry>, budget: u64) {
-        let bytes = match self.recent.iter().position(|(kept, _)| std::sync::Arc::ptr_eq(kept, entry)) {
-            Some(at) => self.recent.remove(at).map_or(0, |(_, bytes)| bytes),
-            None => resolved_entry_bytes(entry),
-        };
-        self.recent.push_front((std::sync::Arc::clone(entry), bytes));
+        if let Some(at) = self.recent.iter().position(|(kept, _)| std::sync::Arc::ptr_eq(kept, entry)) {
+            self.recent.remove(at);
+        }
+        self.recent.push_front((std::sync::Arc::clone(entry), resolved_entry_bytes(entry)));
+        self.evict_over(budget);
+    }
+
+    /// A kept entry that grew is counted again; one the cache does not keep (a resolved file) stays unkept.
+    fn recount(&mut self, entry: &std::sync::Arc<ResolvedEntry>) {
+        if self.recent.iter().any(|(kept, _)| std::sync::Arc::ptr_eq(kept, entry)) {
+            self.touch(entry);
+        }
+    }
+
+    fn evict_over(&mut self, budget: u64) {
         while self.recent.len() > 1 && self.held_bytes() > budget {
             self.recent.pop_back();
         }
@@ -505,6 +533,7 @@ fn stored_program(cache: &std::sync::Arc<DerivedLazyCache>, key: &ResolvedKey, r
         references: stored.references.filter(|_| !orbital_core::runtime::memory_release::serving()),
         diagnostics: None,
         held: 0,
+        answered: Default::default(),
     };
     entry.held = kept.bytes();
     Some(entry)
@@ -1228,7 +1257,7 @@ mod tests {
         let cache = std::sync::Arc::new(DerivedLazyCache::in_dir(root.path(), "tool-a"));
         let key = (path.clone(), "settings-a".to_string());
         let resolved = resolve_file(&path);
-        let bare = ResolvedEntry { schema: resolved.schema.clone(), lazy: Vec::new(), cache: None, reads: resolved.reads.clone(), read_as_it_is: false, references: None, diagnostics: None, held: 0 };
+        let bare = ResolvedEntry { schema: resolved.schema.clone(), lazy: Vec::new(), cache: None, reads: resolved.reads.clone(), read_as_it_is: false, references: None, diagnostics: None, held: 0, answered: Default::default() };
         cache.put_program(&key, &bare);
         assert!(stored_program(&cache, &key, &orbital_core::read_set::ReadRecorder::new()).expect("stored").references().is_none());
     }
@@ -1250,7 +1279,7 @@ mod tests {
         let resolved = resolve_file(&path);
         let root = tempfile::tempdir().unwrap();
         let cache = DerivedLazyCache::in_dir(root.path(), "tool-a");
-        let entry = ResolvedEntry { schema: resolved.schema.clone(), lazy: Vec::new(), cache: None, reads: resolved.reads.clone(), read_as_it_is: false, references: None, diagnostics: None, held: 0 };
+        let entry = ResolvedEntry { schema: resolved.schema.clone(), lazy: Vec::new(), cache: None, reads: resolved.reads.clone(), read_as_it_is: false, references: None, diagnostics: None, held: 0, answered: Default::default() };
         let key = (path, "settings-a".to_string());
         let len = cache.put_program(&key, &entry).expect("stored");
         assert_eq!(len as u64, std::fs::metadata(root.path().join("tool-a").join(DerivedLazyCache::program_file(&key))).unwrap().len());
@@ -1264,7 +1293,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let cache = std::sync::Arc::new(DerivedLazyCache::in_dir(root.path(), "tool-a"));
         cache.put("slot-1", "key-1", cached("Late").as_ref());
-        let entry = ResolvedEntry { schema: resolved.schema.clone(), lazy: vec![LazyPage::of(page("Late", Some("key-1")), true)], cache: None, reads: resolved.reads.clone(), read_as_it_is: false, references: None, diagnostics: None, held: 0 };
+        let entry = ResolvedEntry { schema: resolved.schema.clone(), lazy: vec![LazyPage::of(page("Late", Some("key-1")), true)], cache: None, reads: resolved.reads.clone(), read_as_it_is: false, references: None, diagnostics: None, held: 0, answered: Default::default() };
         let key = (path.clone(), "settings-a".to_string());
         cache.put_program(&key, &entry);
         let back = stored_program(&cache, &key, &orbital_core::read_set::ReadRecorder::new()).expect("stored, and every file it read is unchanged");

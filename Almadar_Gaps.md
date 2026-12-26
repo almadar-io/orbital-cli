@@ -10,6 +10,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 Next code: `G-ORBITAL-CLI-017`
 
 - **G-ORBITAL-CLI-016** [mechanical] — A stuck `orb __generate` compile child looks like a dead server: `program_host.rs` `eval_generate` -> `generate_in_child` waits with no deadline and no log. Owner: orbital-cli. Symptom: the launchpad restart sat at 0% CPU with no port for 5+ minutes (once, machine load 108, sample checked). Reproduction: not reproduced. Prevention rung: none in validate; a test with a child that never answers.
+  - 2026-12-26: re-checked by reading, still present: `commands/program_host.rs` spawns `__generate` and calls `wait_with_output` with no deadline and no log line (the child's stderr is inherited).
   Pillar: 2. Severity: medium.
   Root cause: one-off.
   Evidence: observed.

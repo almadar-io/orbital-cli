@@ -171,7 +171,7 @@ fn program_value(resolved: &Resolved) -> anyhow::Result<orbital_core::Value> {
             std::fs::read_to_string(&resolved.path).map_err(|e| anyhow::anyhow!("failed to read {}: {e}", resolved.path.display()))?;
         orbital_core::json_value::program_from_json(raw.as_bytes()).map_err(|e| anyhow::anyhow!("{} is not valid JSON: {e}", resolved.path.display()))
     } else {
-        Ok(orbital_core::json_value::from_json_value(&(serde_json::to_value(&resolved.schema)?))?)
+        Ok(orbital_core::value_serialize::to_value(&resolved.schema)?)
     }
 }
 
