@@ -632,7 +632,7 @@ fn resolved_hit(key: &ResolvedKey, path: &Path, reads: &orbital_core::read_set::
 // How many programs this thread read, lowered and resolved from their sources rather than from a cache.
 #[cfg(test)]
 thread_local! {
-    static RESOLVES_FROM_SOURCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static RESOLVES_FROM_SOURCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `path` read and resolved with the cache unlocked: a build-time describe resolves the program it names through this cache.

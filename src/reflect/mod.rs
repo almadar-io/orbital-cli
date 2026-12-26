@@ -85,6 +85,11 @@ struct KeptLoad {
 /// The most recent loads, oldest first: one answers again while every file it read is unchanged.
 static KEPT_LOADS: std::sync::Mutex<Vec<KeptLoad>> = std::sync::Mutex::new(Vec::new());
 
+#[cfg(test)]
+thread_local! {
+    static LOADS_FROM_SOURCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `spec` through the loader, a relative specifier resolving from the program file `from`.
 pub(crate) fn resolve_from(spec: &str, from: Option<&Path>) -> anyhow::Result<Resolved> {
     resolve_from_in(spec, from, &orbital_core::read_set::ReadRecorder::new())
@@ -117,6 +122,8 @@ fn resolve_kept(kept: &std::sync::Mutex<Vec<KeptLoad>>, key: LoadKey, recorder: 
     let (cwd, packages, spec, from) = &key;
     let mut loader = ExternalOrbitalLoader::new(LoaderConfig { base_path: cwd.clone(), packages: packages.clone(), reads: recorder.clone(), ..Default::default() });
     recorder.begin();
+    #[cfg(test)]
+    LOADS_FROM_SOURCE.with(|n| n.set(n.get() + 1));
     let loaded = loader.load(spec, from.as_deref(), &mut ImportChain::new()).map(|loaded| Resolved {
         package: owner_of(packages, &loaded.source_path),
         path: loaded.source_path.clone(),
@@ -136,10 +143,17 @@ fn resolve_kept(kept: &std::sync::Mutex<Vec<KeptLoad>>, key: LoadKey, recorder: 
 
 /// The source file a behavior specifier resolves to.
 pub(crate) fn behavior_source_path(spec: &str) -> anyhow::Result<PathBuf> {
+    located(spec).map(|(path, _)| path)
+}
+
+/// The source file a behavior specifier resolves to and the installed package that holds it.
+fn located(spec: &str) -> anyhow::Result<(PathBuf, Option<BehaviorPackage>)> {
     let spec = read_specifier(behavior_part(spec));
     let spec = spec.as_str();
-    let (mut loader, _) = loader_for(std::env::current_dir()?)?;
-    loader.locate(spec, None).map_err(|e| anyhow::anyhow!("cannot resolve `{spec}`: {e}"))
+    let (mut loader, packages) = loader_for(std::env::current_dir()?)?;
+    let path = loader.locate(spec, None).map_err(|e| anyhow::anyhow!("cannot resolve `{spec}`: {e}"))?;
+    let package = owner_of(&packages, &path);
+    Ok((path, package))
 }
 
 /// The behavior a specifier names as a program value; a `.orb` file is read as written.

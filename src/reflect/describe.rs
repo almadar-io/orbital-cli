@@ -1,8 +1,9 @@
 //! A behavior, orbital or trait described from its resolved program: knobs, events, entity, traits, pages and
 //! expectations. The knob vectors a description may carry are attached by std, never here.
 
-use super::{behavior_part, resolve_from_in, Resolved, TRAITS_SEGMENT};
+use super::{behavior_part, located, resolve_from_in, TRAITS_SEGMENT};
 use orbital_compiler::phases::validation::config_type::{orbital_event_names, trait_event_names};
+use orbital_core::behavior_packages::BehaviorPackage;
 use orbital_core::collections::IndexMap;
 use orbital_core::schema::{ConfigField, EntityRef, FieldDefinition, FieldType, OrbitalSchema, PageRef, TraitDefinition, TraitReference};
 use serde::Serialize;
@@ -307,8 +308,8 @@ fn declared_config(config: Option<&IndexMap<String, ConfigField>>) -> DeclaredCo
 /// A behavior as the runtime runs it: lazy behaviors split, every import and composed trait inlined.
 /// The behavior resolved through the process's one resolve cache, the entry `behavior/resolve` answers from: a
 /// describe after a resolve of the same file resolves nothing again.
-fn resolved_program(r: &Resolved, spec: &str, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<std::sync::Arc<crate::commands::dev::ResolvedEntry>> {
-    crate::commands::dev::resolved_file_in(&r.path, false, reads).map_err(|e| anyhow::anyhow!("cannot resolve `{spec}`: {e}"))
+fn resolved_program(path: &Path, spec: &str, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<std::sync::Arc<crate::commands::dev::ResolvedEntry>> {
+    crate::commands::dev::resolved_file_in(path, false, reads).map_err(|e| anyhow::anyhow!("cannot resolve `{spec}`: {e}"))
 }
 
 fn linked_program(entry: &crate::commands::dev::ResolvedEntry) -> anyhow::Result<OrbitalSchema> {
@@ -355,8 +356,8 @@ fn uses_of(schema: &OrbitalSchema) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn canonical_name(resolved: &Resolved, fallback: &str) -> String {
-    match (&resolved.package, resolved.path.file_stem().and_then(|s| s.to_str())) {
+fn canonical_name(package: Option<&BehaviorPackage>, path: &Path, fallback: &str) -> String {
+    match (package, path.file_stem().and_then(|s| s.to_str())) {
         (Some(pkg), Some(name)) => format!("{}/{name}", pkg.prefix),
         _ => fallback.to_string(),
     }
@@ -364,10 +365,10 @@ fn canonical_name(resolved: &Resolved, fallback: &str) -> String {
 
 fn describe_behavior(behavior: &str, only_orbital: Option<&str>, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<BehaviorDescription> {
     let resolved = resolve_from_in(behavior, None, reads)?;
-    let entry = resolved_program(&resolved, behavior, reads)?;
+    let entry = resolved_program(&resolved.path, behavior, reads)?;
     let linked = linked_program(&entry)?;
     let program = &linked;
-    let canonical = canonical_name(&resolved, behavior);
+    let canonical = canonical_name(resolved.package.as_ref(), &resolved.path, behavior);
     let program_json = serde_json::to_value(program)?;
     let program_events: HashSet<String> = program.orbitals.iter().flat_map(orbital_event_names).collect();
     let mut orbitals = Vec::new();
@@ -475,11 +476,11 @@ pub(crate) fn describe_summary(spec: &str) -> anyhow::Result<Value> {
         None => (spec.to_string(), None),
     };
     let reads = orbital_core::read_set::ReadRecorder::new();
-    let resolved = resolve_from_in(&behavior, None, &reads)?;
-    let entry = resolved_program(&resolved, &behavior, &reads)?;
+    let (path, package) = located(&behavior)?;
+    let entry = resolved_program(&path, &behavior, &reads)?;
     let linked = linked_program(&entry)?;
     let program = &linked;
-    let canonical = canonical_name(&resolved, &behavior);
+    let canonical = canonical_name(package.as_ref(), &path, &behavior);
     let program_events: HashSet<String> = program.orbitals.iter().flat_map(orbital_event_names).collect();
     let knobs = knob_fields(program.config.as_ref(), &EventVocab { scalar: &program_events, member: &program_events })?;
     let orbitals: Vec<Value> = program
@@ -543,7 +544,7 @@ fn authored_trait(path: &Path, trait_name: &str) -> anyhow::Result<Option<orbita
 
 fn describe_trait(value: Option<Value>, behavior: &str, trait_name: &str, from: Option<&Path>, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<Value> {
     let resolved = resolve_from_in(behavior, from, reads)?;
-    let entry = resolved_program(&resolved, behavior, reads)?;
+    let entry = resolved_program(&resolved.path, behavior, reads)?;
     let linked = linked_program(&entry)?;
     let program = &linked;
     let td = inline_trait(program, trait_name).ok_or_else(|| anyhow::anyhow!("no inline trait `{trait_name}` in `{}`", program.name))?;
@@ -566,7 +567,7 @@ fn describe_trait(value: Option<Value>, behavior: &str, trait_name: &str, from: 
         Some(authored) => authored,
         None => orbital_lolo::unlower::print_trait(td).map_err(|e| anyhow::anyhow!("cannot print `{trait_name}`: {e}"))?,
     });
-    let value = value.unwrap_or_else(|| serde_json::json!({ "behavior": canonical_name(&resolved, behavior), "trait": trait_name }));
+    let value = value.unwrap_or_else(|| serde_json::json!({ "behavior": canonical_name(resolved.package.as_ref(), &resolved.path, behavior), "trait": trait_name }));
     Ok(serde_json::to_value(TraitDescription {
         value,
         knobs,
@@ -685,6 +686,25 @@ mod tests {
         );
         std::fs::write(&path, program).unwrap();
         serde_json::to_value(describe_behavior(&path.display().to_string(), None, &Default::default()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_summary_describe_after_a_resolve_reads_the_source_no_second_time() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = dir.path().join("guest.lolo");
+        std::fs::write(&path, "app guest [\n  version: \"1.0.0\",\n]\n\norbital GuestO {\n  entity E [runtime] {\n    id : string!\n  }\n\n  trait T -> E {\n    initial: idle\n\n    state idle {\n      INIT -> idle\n    }\n  }\n}\n").unwrap();
+        let spec = path.display().to_string();
+        let taken = || (crate::commands::dev::RESOLVES_FROM_SOURCE.with(std::cell::Cell::get), super::super::LOADS_FROM_SOURCE.with(std::cell::Cell::get));
+        let located = crate::reflect::behavior_source_path(&spec).unwrap();
+        crate::commands::dev::resolved_file_in(&located, false, &Default::default()).unwrap();
+        let after_resolve = taken();
+        let summary = describe_summary(&spec).unwrap();
+        assert_eq!(summary["orbitals"][0]["traits"][0]["trait"], "T", "{summary}");
+        assert_eq!(taken(), after_resolve, "the describe loads and resolves nothing");
+
+        let unknown = "no-such-package/no-such-behavior";
+        let loaded = crate::reflect::resolve_from(unknown, None).map(|_| ()).unwrap_err().to_string();
+        assert_eq!(describe_summary(unknown).unwrap_err().to_string(), loaded);
     }
 
     #[test]
