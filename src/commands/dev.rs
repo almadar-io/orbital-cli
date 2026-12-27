@@ -887,7 +887,7 @@ pub(crate) fn resolve_command_to_temp(path: &Path) -> anyhow::Result<ResolvedPro
 fn derived_dir() -> PathBuf {
     match std::env::var_os("ALMADAR_DERIVED_CACHE") {
         Some(d) if !d.is_empty() => PathBuf::from(d),
-        _ => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".almadar").join("derived"),
+        _ => orbital_core::behavior_packages::user_home_dir().unwrap_or_default().join(".almadar").join("derived"),
     }
 }
 

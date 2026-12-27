@@ -359,7 +359,7 @@ fn slash_path(path: &Path) -> String {
 fn vectors_place(vectors: &Path, cwd: &Path, cache: &Path) -> VectorsPlace {
     let outside = VectorsPlace { kind: "outside", rel: None };
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let home_store = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".almadar").join("sidecars"));
+    let home_store = orbital_core::behavior_packages::user_home_dir().map(|home| home.join(".almadar").join("sidecars"));
     if home_store.is_some_and(|store| real(&store) == real(cache)) {
         if let Ok(rel) = real(vectors).strip_prefix(real(cache)) {
             return VectorsPlace { kind: "sidecars", rel: Some(slash_path(rel)) };
