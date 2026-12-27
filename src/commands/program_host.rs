@@ -655,7 +655,7 @@ fn registered_kernel(schema: orbital_core::OrbitalSchema) -> Result<std::sync::A
     let kernel = RuntimeKernel::new(
         orbital_core::RuntimeEnvironment::Server,
         std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
-        { let mut c = orbital_core::KernelConfig::default(); c.load_check = orbital_core::runtime::config::LoadCheck::Report; c.halves = orbital_core::runtime::config::ProgramHalves::Whole; c },
+        { let mut c = orbital_core::KernelConfig::new(orbital_core::runtime::config::HostScheduler::CallingThread); c.load_check = orbital_core::runtime::config::LoadCheck::Report; c.halves = orbital_core::runtime::config::ProgramHalves::Whole; c },
     );
     kernel.register_schema(schema)?;
     Ok(kernel)
@@ -1697,7 +1697,7 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, options: C
             replay_kernel = RuntimeKernel::new(
                 orbital_core::RuntimeEnvironment::Server,
                 std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
-                { let mut c = orbital_core::KernelConfig::default(); c.clock = Some(clock.dispatch_clock()); c.test_hosts = true; c.halves = orbital_core::runtime::config::ProgramHalves::Whole; c },
+                { let mut c = orbital_core::KernelConfig::new(orbital_core::runtime::config::HostScheduler::CallingThread); c.clock = Some(clock.dispatch_clock()); c.test_hosts = true; c.halves = orbital_core::runtime::config::ProgramHalves::Whole; c },
             );
             replay_kernel.set_os_anchors(orbital_core::runtime::os_host::OsAnchors::of_process());
             if !lazy.is_empty() {

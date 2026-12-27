@@ -304,8 +304,8 @@ fn p_086_r_stored_and_linked_programs_open_the_same_pages() {
         _ => None,
     }).collect();
     println!("routes: {}", routes.len());
-    let as_stored = orbital_core::embed::EmbeddedServer::new(bound).expect("the stored program registers");
-    let as_linked = orbital_core::embed::EmbeddedServer::new(linked).expect("the linked program registers");
+    let as_stored = orbital_core::embed::EmbeddedServer::new(bound, orbital_core::runtime::config::HostScheduler::CallingThread).expect("the stored program registers");
+    let as_linked = orbital_core::embed::EmbeddedServer::new(linked, orbital_core::runtime::config::HostScheduler::CallingThread).expect("the linked program registers");
     let mut differing = Vec::new();
     for route in &routes {
         let (a, b) = (as_stored.page_circuit(None, Some(route)), as_linked.page_circuit(None, Some(route)));
