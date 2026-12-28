@@ -709,12 +709,13 @@ fn warm_imports(content: &str, options: &orbital_compiler::CompilerOptions, path
 
 /// A server resolves a program it has not stored in a child copy of this orb, which stores it before it exits, and
 /// reads the stored program back: the resolve's heap ends with the child instead of staying fragmented in the server
-/// (P-049). `None` (resolve here) outside a server, without a disk cache, or when the child stored nothing.
+/// (P-049). `None` (resolve here) outside a server, without a disk cache, for a file that is resolved already (a child
+/// would store nothing), or when the child stored nothing.
 fn resolved_by_child(key: &ResolvedKey, path: &Path, reads: &orbital_core::read_set::ReadRecorder) -> Option<std::sync::Arc<ResolvedEntry>> {
     if !orbital_core::runtime::memory_release::serving() || LAZY_CACHE.is_none() {
         return None;
     }
-    if CHILD_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+    if CHILD_REFUSED.load(std::sync::atomic::Ordering::Relaxed) || states_it_is_resolved(path) {
         return None;
     }
     let exe = std::env::current_exe().ok()?;
@@ -743,6 +744,18 @@ fn resolved_by_child(key: &ResolvedKey, path: &Path, reads: &orbital_core::read_
         tracing::error!(target: "almadar:cli:resolve-cache", path = %path.display(), key = ?key, folder = %folder, "the child stored the program but the cache has no entry for this key; resolving here");
     }
     hit
+}
+
+/// Whether the `.orb` file at `path` carries the stamp of a resolved program, read without building the program.
+fn states_it_is_resolved(path: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Stamp {
+        resolved: Option<serde::de::IgnoredAny>,
+    }
+    if path.extension().is_none_or(|ext| ext != "orb") {
+        return false;
+    }
+    std::fs::read(path).ok().and_then(|text| orbital_core::json_value::from_json_slice::<Stamp>(&text).ok()).is_some_and(|stamp| stamp.resolved.is_some())
 }
 
 /// Set once a child refused for a toolchain mismatch: the server's binary was replaced, so no child is asked again.
@@ -1893,6 +1906,20 @@ mod tests {
         assert!(entry.schema().resolved.is_some(), "the resolved source keeps its stamp");
         assert_eq!(held(&resolved), 0, "a resolved file is its own cache (EXEC-LOAD-1)");
         assert!(!RESOLVED.lock().unwrap().recent.iter().any(|(kept, _)| std::sync::Arc::ptr_eq(kept, &entry)), "nothing else keeps it alive");
+    }
+
+    // A server starts no child for it: the child would read the file, store nothing and be answered by reading it again.
+    #[test]
+    fn a_resolved_file_says_so_before_anything_resolves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("post.orb"), POST).unwrap();
+        let source = dir.path().join("site.orb");
+        std::fs::write(&source, SITE).unwrap();
+        let resolved = dir.path().join("site.resolved.orb");
+        std::fs::write(&resolved, orbital_compiler::phases::lazy::resolved_json(resolve_file(&source).schema()).unwrap()).unwrap();
+        assert!(states_it_is_resolved(&resolved));
+        assert!(!states_it_is_resolved(&source), "control: a source still goes to a child");
+        assert!(!states_it_is_resolved(&dir.path().join("gone.orb")), "control: a file that cannot be read is reported by its resolution");
     }
 
     #[test]
