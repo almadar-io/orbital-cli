@@ -685,29 +685,15 @@ fn effect_placements_value(schemas: &[&orbital_core::OrbitalSchema], programs: &
 }
 
 /// [`resolved_value`] typed, for a host that opens the program: the resolved program at the absolute `path` and each
-/// lazy program under the file (`orbRef`) its lazy page names. A program read as it is (EXEC-LOAD-1) keeps the await
-/// renders its file carries; one resolved here gains them as the printed resolve output does.
+/// lazy program under the file (`orbRef`) its lazy page names.
 pub(crate) fn resolved_program(path: &Path) -> anyhow::Result<(orbital_core::OrbitalSchema, std::collections::HashMap<String, orbital_core::OrbitalSchema>)> {
-    use orbital_compiler::phases::await_render::set_await_renders;
     anyhow::ensure!(path.is_absolute(), "`path` is the program's absolute path, not {}", path.display());
     let (entry, lazy) = super::dev::resolved_with_lazy(path)?;
-    let as_it_is = entry.read_as_it_is();
-    let mut program = match std::sync::Arc::try_unwrap(entry) {
+    let program = match std::sync::Arc::try_unwrap(entry) {
         Ok(entry) => entry.into_schema(),
         Err(held) => held.schema().clone(),
     };
-    if !as_it_is {
-        set_await_renders(&mut program)?;
-    }
-    let lazy = lazy
-        .into_iter()
-        .map(|mut child| {
-            if !as_it_is {
-                set_await_renders(&mut child.schema)?;
-            }
-            Ok((child.orb_ref, child.schema))
-        })
-        .collect::<Result<_, orbital_compiler::phases::await_render::AwaitRenderError>>()?;
+    let lazy = lazy.into_iter().map(|child| (child.orb_ref, child.schema)).collect();
     Ok((program, lazy))
 }
 
@@ -3797,12 +3783,11 @@ orbital O {
         let typed_json = serde_json::to_value(&typed).unwrap();
         assert_eq!(typed_json, serde_json::to_value(&through).unwrap());
         assert!(lazy.is_empty());
-        assert!(typed_json["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["awaitRender"].is_array(), "the await render is carried: {typed_json}");
         let resolved_file = dir.path().join("awaiting-resolved.orb");
         std::fs::write(&resolved_file, resolved_read(&source, None).map(|r| r.text).expect("orb resolve")).unwrap();
         let (as_it_is, _) = ProgramHost.resolved_program(&resolved_file.display().to_string()).expect("typed read of the resolved file");
         assert!(as_it_is.resolved.is_some());
-        assert_eq!(serde_json::to_value(&as_it_is).unwrap()["orbitals"], typed_json["orbitals"], "a resolved file is opened as it is, await renders included");
+        assert_eq!(serde_json::to_value(&as_it_is).unwrap()["orbitals"], typed_json["orbitals"], "a resolved file is opened as it is");
         let old_route = resolved_value(&resolved_file, false).expect("resolved value of the resolved file");
         let old_schema: orbital_core::OrbitalSchema = serde_json::from_value(json(&old_route.get_path("program").expect("program"))).expect("a schema");
         assert_eq!(format!("{as_it_is:#?}"), format!("{old_schema:#?}"), "the typed read of a resolved file is the schema the value route built, field for field and in order");

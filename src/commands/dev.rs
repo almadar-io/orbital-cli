@@ -178,10 +178,6 @@ impl ResolvedEntry {
         self.schema
     }
 
-    pub(crate) fn read_as_it_is(&self) -> bool {
-        self.read_as_it_is
-    }
-
     pub(crate) fn references(&self) -> Option<&ResolvedReferences> {
         self.references.as_ref()
     }
