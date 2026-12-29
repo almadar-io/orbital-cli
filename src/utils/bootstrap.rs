@@ -490,7 +490,7 @@ mod tests {
         let core = r#"{ "versions": {
             "11.0.0": { "version": "11.0.0", "orbLanguage": { "version": "1.7.0" }, "dist": { "tarball": "https://r/core-11.tgz", "integrity": "sha512-g" } },
             "12.0.0": { "version": "12.0.0", "orbLanguage": { "version": "1.11.0" }, "dist": { "tarball": "https://r/core-12.tgz", "integrity": "sha512-h" } },
-            "13.0.0": { "version": "13.0.0", "orbLanguage": { "version": "2.0.0" }, "dist": { "tarball": "https://r/core-13.tgz", "integrity": "sha512-i" } },
+            "13.0.0": { "version": "13.0.0", "orbLanguage": { "version": "1.6.9" }, "dist": { "tarball": "https://r/core-13.tgz", "integrity": "sha512-i" } },
             "14.0.0": { "version": "14.0.0", "orbLanguage": { "compiler": ">=17.0.0" }, "dist": { "tarball": "https://r/core-14.tgz", "integrity": "sha512-j" } }
         } }"#;
         assert_eq!(pick(CORE_PACKAGE, core, &Need::Reads, REGISTRY).unwrap().version, "12.0.0", "a language outside LANGUAGE_READS or none at all is never picked");
