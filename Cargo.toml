@@ -32,7 +32,6 @@ orbital-compiler = { git = "https://github.com/almadar-io/orbital-compiler", bra
 orbital-lolo = { git = "https://github.com/almadar-io/orbital-lolo", branch = "main" }
 # The native orb answers `gpu/*` through orbital-canvas.
 orbital-shell-rust = { git = "https://github.com/almadar-io/orbital-shell-rust", branch = "main", features = ["gpu"] }
-thiserror = "1.0"
 base64 = "0.22"
 
 # CLI essentials only
@@ -40,16 +39,12 @@ clap = { version = "4.0", features = ["derive"] }
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
-# `orb run` stops on SIGINT/SIGTERM.
-tokio = { version = "1.0", features = ["full"] }
 # Logging flags, live phase spinners and timing outputs (`utils/terminal.rs`).
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-indicatif = "0.3.13"
 indicatif = "0.18.0"
 
-# Source Map v3 emission for `orb emit --map` and `orb trace`
-sourcemap = "9"
 # Wire-shape fixture pass (`verify_server::run_fixture_pass`).
 ureq = { version = "2.9", default-features = false, features = ["json", "tls"] }
 # Embedding-text hashes (`behaviors texts`).
