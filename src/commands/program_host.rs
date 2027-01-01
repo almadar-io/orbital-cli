@@ -1822,7 +1822,7 @@ impl ProgramHost {
                 return Err(failure(format!("{op}: unsupported option \"{key}\" with `report`")));
             }
         }
-        if flag("catalogs")? || flag("prepare")? {
+        if flag("catalogs")? {
             reads.note_unrepeatable(op);
         }
         if flag("catalogs")? {
@@ -1847,7 +1847,7 @@ impl ProgramHost {
             if flag("catalogs")? || !findings.is_empty() {
                 return Err(failure(format!("{op}: `prepare` holds the report the lint's `findings` complete and takes neither them nor `catalogs`")));
             }
-            let report = crate::utils::validation::prepared_validation_report(path, patterns.as_deref(), services.as_deref(), flag("denyWarnings")?)
+            let report = crate::utils::validation::prepared_validation_report(path, patterns.as_deref(), services.as_deref(), flag("denyWarnings")?, reads)
                 .map_err(|e| failure(format!("{op}: {e}")))?;
             return serialized(&report);
         }
@@ -5124,6 +5124,46 @@ orbital O {
         prepare_probe(dir.path(), "nowhere");
         let after = validated(serde_json::json!({ "report": true, "path": path, "findings": [] }));
         assert!(!after["errors"].as_array().expect("errors").is_empty(), "the edit is seen: {after}");
+    }
+
+    fn still_true(read: &orbital_core::read_set::ReadSet) -> bool {
+        orbital_core::read_set::ReadRecorder::new().is_current(read)
+    }
+
+    /// What `program/validate` read for `options`, recorded as for a command whose answer may be kept.
+    fn recorded(options: serde_json::Value) -> orbital_core::read_set::ReadSet {
+        let reads = orbital_core::read_set::ReadRecorder::new();
+        reads.begin();
+        let host = RecordedProgramHost { reads: reads.clone(), running: Default::default() };
+        host.run("program/validate", &[Value::Null, from_json(options).unwrap()]).expect("reports");
+        reads.end()
+    }
+
+    #[test]
+    fn a_report_prepared_beside_the_lint_names_the_files_it_read_so_the_answer_can_be_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = prepare_probe(dir.path(), "idle");
+        let options = serde_json::json!({ "report": true, "path": path, "prepare": true });
+        let read = recorded(options.clone());
+        assert!(still_true(&read), "every file it read is unchanged");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        prepare_probe(dir.path(), "nowhere");
+        assert!(!still_true(&read), "the program changed");
+        let catalogs = recorded(serde_json::json!({ "report": true, "path": path, "catalogs": true }));
+        assert!(!still_true(&catalogs), "control: an answer whose reads are not followed is never kept");
+    }
+
+    #[test]
+    fn a_prepared_report_names_its_services_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = prepare_probe(dir.path(), "idle");
+        let services = dir.path().join("services.json");
+        std::fs::write(&services, r#"{"version":"1","services":{}}"#).unwrap();
+        let read = recorded(serde_json::json!({ "report": true, "path": path, "prepare": true, "services": services.display().to_string() }));
+        assert!(still_true(&read));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&services, r#"{"version":"2","services":{}}"#).unwrap();
+        assert!(!still_true(&read), "the services file changed");
     }
 
     #[test]

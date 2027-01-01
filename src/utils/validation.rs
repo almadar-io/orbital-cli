@@ -193,6 +193,9 @@ fn prepare(path: &std::path::Path, patterns_path: Option<&std::path::Path>, serv
     reads.note(path);
     let prepared = (|| {
         let extra_patterns = load_extra_patterns(path, patterns_path, &reads);
+        if let Some(services) = services_path {
+            reads.note(services);
+        }
         let service_registry = load_services_registry(services_path).ok()?;
         let mut options = orbital_compiler::CompilerOptions::from_env();
         options.inline.loader_config.reads = reads.clone();
@@ -244,9 +247,10 @@ pub(crate) fn prepared_validation_report(
     patterns_path: Option<&std::path::Path>,
     services_path: Option<&std::path::Path>,
     deny_warnings: bool,
+    reads: &orbital_core::read_set::ReadRecorder,
 ) -> anyhow::Result<ValidationJsonOutput> {
     if language_data_finding().is_some() || orbital_compiler::phases::validation::report::discovery_refusal(&orbital_compiler::CompilerOptions::from_env()).is_some() {
-        return validation_report(path, patterns_path, services_path, deny_warnings, &[]);
+        return validation_report_reading(path, patterns_path, services_path, deny_warnings, &[], reads);
     }
     let cell = PreparedCell::default();
     PREPARED
@@ -254,8 +258,11 @@ pub(crate) fn prepared_validation_report(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(prepared_key(path, patterns_path, services_path), std::sync::Arc::clone(&cell));
     match cell.get_or_init(|| prepare(path, patterns_path, services_path)) {
-        Some(prepared) => Ok(json_output(prepared_report(prepared, &[]), deny_warnings)),
-        None => validation_report(path, patterns_path, services_path, deny_warnings, &[]),
+        Some(prepared) => {
+            reads.replay(&prepared.reads);
+            Ok(json_output(prepared_report(prepared, &[]), deny_warnings))
+        }
+        None => validation_report_reading(path, patterns_path, services_path, deny_warnings, &[], reads),
     }
 }
 
@@ -494,7 +501,7 @@ mod tests {
         let (read, inlines) = counting_inlines(|| crate::commands::dev::resolved_file(&file).map(|_| ()));
         read.expect("the lint reads the program");
         assert!(inlines > 0, "control: reading the program inlines it");
-        let (report, inlines) = counting_inlines(|| prepared_validation_report(&file, None, None, false).expect("report"));
+        let (report, inlines) = counting_inlines(|| prepared_validation_report(&file, None, None, false, &orbital_core::read_set::ReadRecorder::new()).expect("report"));
         assert!(report.valid, "{:?}", report.errors);
         let serving = orbital_core::runtime::memory_release::serving();
         assert_eq!(inlines == 0, !serving, "validation reads the resolution the lint read; a server holds none and inlines its own");
