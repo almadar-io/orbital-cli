@@ -304,7 +304,15 @@ pub(crate) fn run_command_program(
     let reads = orbital_core::read_set::ReadRecorder::new();
     reads.begin();
     let resolved = crate::commands::dev::resolve_command_to_temp(program, &reads)?;
-    let host = states_kept(&resolved.path())?.then(|| {
+    let keeps = states_kept(&resolved.path())?;
+    let results = match (&slot, &orb) {
+        (Some(slot), Some((began, orb))) if keeps && orbital_core::read_set::stamp(orb).as_ref() == Some(began) => slot
+            .results(&resolved.path(), began)
+            .inspect_err(|error| tracing::debug!(target: "almadar:cli:resolve-cache", %error, "kept results not read"))
+            .ok(),
+        _ => None,
+    };
+    let host = keeps.then(|| {
         match orb {
             Some((began, orb)) => {
                 reads.note(&orb);
@@ -316,7 +324,7 @@ pub(crate) fn run_command_program(
         }
         std::sync::Arc::new(crate::commands::program_host::RecordedProgramHost { reads: reads.clone(), running: Default::default() })
     });
-    let runtime = boot_resolved_command(&resolved, None, host.as_ref())?;
+    let runtime = boot_resolved_command(&resolved, None, host.as_ref(), results.clone())?;
     let answer = answer_command(&runtime, command, argv, cwd);
     match (answer.headers.get(KEPT_HEADER).map(String::as_str), host) {
         (Some(KEPT_BY_READS), Some(host)) => {
@@ -324,6 +332,9 @@ pub(crate) fn run_command_program(
                 reads.note_unrepeatable("a program op still running");
             }
             if let Some(slot) = slot {
+                if let Some(results) = &results {
+                    slot.keep_results(results);
+                }
                 slot.keep(&answer, settings, reads.end());
             }
         }
@@ -361,7 +372,7 @@ fn boot_command_program(
     program: &Path,
     anchors: Option<orbital_core::runtime::os_host::OsAnchors>,
 ) -> anyhow::Result<std::sync::Arc<orbital_shell_rust::host::Host>> {
-    boot_resolved_command(&crate::commands::dev::resolve_command_to_temp(program, &Default::default())?, anchors, None)
+    boot_resolved_command(&crate::commands::dev::resolve_command_to_temp(program, &Default::default())?, anchors, None, None)
 }
 
 /// Boots a resolved command program; with `recorded` the host and that program port record what it reads.
@@ -369,6 +380,7 @@ fn boot_resolved_command(
     resolved: &crate::commands::dev::ResolvedProgram,
     anchors: Option<orbital_core::runtime::os_host::OsAnchors>,
     recorded: Option<&std::sync::Arc<crate::commands::program_host::RecordedProgramHost>>,
+    kept_results: Option<std::sync::Arc<orbital_core::evaluator::kept_results::KeptResults>>,
 ) -> anyhow::Result<std::sync::Arc<orbital_shell_rust::host::Host>> {
     let host = orbital_shell_rust::host::SubstratePort(match recorded {
         Some(recorded) => std::sync::Arc::clone(recorded) as std::sync::Arc<dyn orbital_core::effects::executor::SubstrateHandler>,
@@ -378,6 +390,7 @@ fn boot_resolved_command(
         substrate: Some(host),
         anchors,
         reads: recorded.map(|recorded| recorded.reads.clone()),
+        kept_results,
         halves: orbital_core::runtime::config::ProgramHalves::Whole,
         ..orbital_shell_rust::host::HostConfig::default()
     };

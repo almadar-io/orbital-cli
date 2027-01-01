@@ -441,6 +441,20 @@ impl DerivedLazyCache {
         std::fs::write(staged.path(), bytes)?;
         staged.persist(self.dir.join(name)).map(|_| ()).map_err(|e| e.error)
     }
+
+    /// Deletes the files named `<prefix>…` but for the `count` written last.
+    fn keep_newest(&self, prefix: &str, count: usize) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return };
+        let mut files: Vec<_> = entries
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+            .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+            .collect();
+        files.sort();
+        for (_, path) in files.iter().rev().skip(count) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl orbital_compiler::phases::lazy::LazyResolveCache for DerivedLazyCache {
@@ -515,6 +529,9 @@ impl DerivedLazyCache {
     }
 }
 
+/// How many command lines' results are stored at once; a large app's take tens of megabytes.
+const RESULT_FILES: usize = 8;
+
 /// A command's answer as it is stored: the answer and every file the command read, its program and this orb among them.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredAnswer {
@@ -566,6 +583,32 @@ impl AnswerSlot {
             .ok()?;
         let same_settings = stored.settings == Self::settings();
         (same_settings && Self::checked() && orbital_core::read_set::ReadRecorder::new().is_current(&stored.reads)).then_some(stored.answer)
+    }
+
+    fn results_file(&self) -> String {
+        self.0.replacen("answer-", "results-", 1)
+    }
+
+    /// What the program's pure callbacks made when this command line last ran, for a run of `program` by the orb binary
+    /// `orb` stamps (EXEC-EVAL-15).
+    pub(crate) fn results(&self, program: &Path, orb: &str) -> std::io::Result<std::sync::Arc<orbital_core::evaluator::kept_results::KeptResults>> {
+        use sha2::{Digest, Sha256};
+        let mut basis = Sha256::new();
+        feed(&mut basis, "program", &std::fs::read(program)?);
+        feed(&mut basis, "orb", orb.as_bytes());
+        let operators = orbital_core::language_data::operator_data().map_err(std::io::Error::other)?;
+        feed(&mut basis, "operators", operators.operators.as_bytes());
+        let stored = LAZY_CACHE.as_ref().and_then(|cache| std::fs::read(cache.dir.join(self.results_file())).ok());
+        Ok(orbital_core::evaluator::kept_results::KeptResults::from_store(stored.as_deref(), basis.finalize().into()))
+    }
+
+    /// Stores what this run's callbacks made, beside those of the other command lines run last.
+    pub(crate) fn keep_results(&self, results: &orbital_core::evaluator::kept_results::KeptResults) {
+        let Some(cache) = LAZY_CACHE.as_ref() else { return };
+        let (reused, computed) = results.counts();
+        let stored = results.to_store().map_err(std::io::Error::other).and_then(|bytes| cache.write(&self.results_file(), &bytes).map(|()| bytes.len()));
+        tracing::debug!(target: "almadar:cli:resolve-cache", slot = %self.0, reused, computed, ?stored, "kept results");
+        cache.keep_newest("results-", RESULT_FILES);
     }
 
     /// The compiler settings a run begins with.
@@ -1198,6 +1241,23 @@ mod tests {
     use super::*;
     use orbital_compiler::phases::lazy::{CachedLazy, LazyResolveCache, ResolvedLazy};
     use std::cell::Cell;
+
+    #[test]
+    fn only_the_results_of_the_command_lines_run_last_stay_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DerivedLazyCache { dir: dir.path().to_path_buf() };
+        cache.write("answer-a.json", b"kept").unwrap();
+        for n in 0..5u64 {
+            let name = format!("results-{n}.json");
+            cache.write(&name, b"{}").unwrap();
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000 + n);
+            std::fs::File::options().write(true).open(dir.path().join(name)).unwrap().set_modified(at).unwrap();
+        }
+        cache.keep_newest("results-", 2);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["answer-a.json", "results-3.json", "results-4.json"]);
+    }
 
     #[test]
     fn an_answer_of_one_orb_is_never_given_by_another() {
