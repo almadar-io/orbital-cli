@@ -515,6 +515,89 @@ impl DerivedLazyCache {
     }
 }
 
+/// A command's answer as it is stored: the answer and every file the command read, its program and this orb among them.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredAnswer {
+    /// The compiler settings of the run ([`settings_key`]): the installed packages and the app's own scope.
+    settings: String,
+    answer: super::program_command::CommandAnswer,
+    reads: orbital_core::read_set::ReadSet,
+}
+
+/// Where one command line's answer is stored: the orb that gives it, its program, words and folder, and the user's home
+/// name it.
+pub(crate) struct AnswerSlot(String);
+
+impl AnswerSlot {
+    /// `None` where this process cannot name its own binary or home.
+    pub(crate) fn of(program: &Path, command: &str, argv: &[String], cwd: &Path) -> Option<Self> {
+        let anchors = orbital_core::runtime::os_host::OsAnchors::of_process();
+        Some(Self::given_by(&std::env::current_exe().ok()?, &anchors.home?, program, command, argv, cwd))
+    }
+
+    fn given_by(orb: &Path, home: &Path, program: &Path, command: &str, argv: &[String], cwd: &Path) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        feed(&mut hasher, "orb", path_bytes(orb));
+        feed(&mut hasher, "home", path_bytes(home));
+        feed(&mut hasher, "program", path_bytes(program));
+        feed(&mut hasher, "command", command.as_bytes());
+        for word in argv {
+            feed(&mut hasher, "word", word.as_bytes());
+        }
+        feed(&mut hasher, "cwd", path_bytes(cwd));
+        AnswerSlot(format!("answer-{}.json", hasher.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()))
+    }
+
+    /// The stored answer, while every file its command read is as it was read.
+    pub(crate) fn current(&self) -> Option<super::program_command::CommandAnswer> {
+        self.current_in(LAZY_CACHE.as_ref()?)
+    }
+
+    /// A host that declared folders unchanging checks nothing under them, so an answer from before says nothing there.
+    fn checked() -> bool {
+        orbital_compiler::CompilerOptions::from_env().inline.loader_config.packages.iter().all(|package| !orbital_core::read_set::is_immutable(&package.root))
+    }
+
+    fn current_in(&self, cache: &DerivedLazyCache) -> Option<super::program_command::CommandAnswer> {
+        let raw = std::fs::read(cache.dir.join(&self.0)).ok()?;
+        let stored: StoredAnswer = orbital_core::json_value::from_json_slice(&raw)
+            .inspect_err(|error| tracing::debug!(target: "almadar:cli:resolve-cache", slot = %self.0, %error, "stored answer not readable"))
+            .ok()?;
+        let same_settings = stored.settings == Self::settings();
+        (same_settings && Self::checked() && orbital_core::read_set::ReadRecorder::new().is_current(&stored.reads)).then_some(stored.answer)
+    }
+
+    /// The compiler settings a run begins with.
+    pub(crate) fn settings() -> String {
+        settings_key(&orbital_compiler::CompilerOptions::from_env())
+    }
+
+    /// Stores `answer`, given under `settings` for the files in `reads`; one that rests on anything no later check covers
+    /// is not stored.
+    pub(crate) fn keep(&self, answer: &super::program_command::CommandAnswer, settings: String, reads: orbital_core::read_set::ReadSet) {
+        if let Some(cache) = LAZY_CACHE.as_ref() {
+            self.keep_in(cache, answer, settings, reads);
+        }
+    }
+
+    fn keep_in(&self, cache: &DerivedLazyCache, answer: &super::program_command::CommandAnswer, settings: String, reads: orbital_core::read_set::ReadSet) {
+        if let Some(asked) = reads.unrepeatable() {
+            tracing::debug!(target: "almadar:cli:resolve-cache", slot = %self.0, asked, "answer not kept");
+            return;
+        }
+        // A file written while the command read it, or read in two states, leaves a record that does not hold now.
+        if !orbital_core::read_set::ReadRecorder::new().is_current(&reads) {
+            tracing::debug!(target: "almadar:cli:resolve-cache", slot = %self.0, "answer not kept: a file changed while the command ran");
+            return;
+        }
+        let stored = serde_json::to_vec(&StoredAnswer { settings, answer: answer.clone(), reads }).map_err(std::io::Error::other).and_then(|bytes| cache.write(&self.0, &bytes));
+        if let Err(error) = stored {
+            tracing::debug!(target: "almadar:cli:resolve-cache", slot = %self.0, %error, "answer not stored");
+        }
+    }
+}
+
 /// The program `key` names as `cache` stored it, while every file its resolution read is unchanged; its lazy pages are
 /// read from the same cache.
 fn stored_program(cache: &std::sync::Arc<DerivedLazyCache>, key: &ResolvedKey, reads: &orbital_core::read_set::ReadRecorder) -> Option<ResolvedEntry> {
@@ -877,18 +960,17 @@ pub(crate) fn resolved_lazy_page(path: &Path, file: &str, split_pages: bool) -> 
 
 /// [`resolve_to_temp`] for a command program: one std ships is resolved once per state of the files its resolution
 /// read and cached under the derived-data directory; any other program resolves as usual.
-pub(crate) fn resolve_command_to_temp(path: &Path) -> anyhow::Result<ResolvedProgram> {
-    let reads = orbital_core::read_set::ReadRecorder::new();
+pub(crate) fn resolve_command_to_temp(path: &Path, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<ResolvedProgram> {
     match std_command_key(path)? {
         Some((stem, key)) => cached_resolve(
             &derived_dir().join("programs"),
             &std::env::temp_dir(),
             &stem,
             &key,
-            &reads,
+            reads,
             |reads| resolve_to_temp_in(path, reads),
         ),
-        None => resolve_to_temp(path),
+        None => resolve_to_temp_in(path, reads),
     }
 }
 
@@ -1116,6 +1198,14 @@ mod tests {
     use super::*;
     use orbital_compiler::phases::lazy::{CachedLazy, LazyResolveCache, ResolvedLazy};
     use std::cell::Cell;
+
+    #[test]
+    fn an_answer_of_one_orb_is_never_given_by_another() {
+        let slot = |orb: &str, home: &str| AnswerSlot::given_by(Path::new(orb), Path::new(home), Path::new("/p/validate.lolo"), "validate", &["a.lolo".to_string()], Path::new("/w")).0;
+        assert_ne!(slot("/bin/orb", "/home/a"), slot("/bin/orb-dev", "/home/a"), "two binaries");
+        assert_ne!(slot("/bin/orb", "/home/a"), slot("/bin/orb", "/home/b"), "two homes, each with its own ~/.orb");
+        assert_eq!(slot("/bin/orb", "/home/a"), slot("/bin/orb", "/home/a"), "control: the same command line");
+    }
 
     #[test]
     fn a_toolchain_refusal_stops_every_later_child_resolve() {

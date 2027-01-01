@@ -136,7 +136,7 @@ type Parsed = (String, orbital_core::schema::OrbitalSchema, Option<orbital_lolo:
 
 /// The file at `path` read and parsed, or the report that refuses it (with the lint's `program_findings` beside a parse error).
 fn parsed(path: &std::path::Path, program_findings: &[ProgramFinding], reads: &orbital_core::read_set::ReadRecorder) -> Result<Parsed, Report> {
-    let content = std::fs::read_to_string(path).map_err(|e| {
+    let content = reads.read_to_string(path).map_err(|e| {
         Report::refused(Finding {
             code: "FILE_READ_ERROR".to_string(),
             message: format!("Failed to read schema file: {e}"),
@@ -192,7 +192,7 @@ fn prepare(path: &std::path::Path, patterns_path: Option<&std::path::Path>, serv
     reads.begin();
     reads.note(path);
     let prepared = (|| {
-        let extra_patterns = load_extra_patterns(path, patterns_path);
+        let extra_patterns = load_extra_patterns(path, patterns_path, &reads);
         let service_registry = load_services_registry(services_path).ok()?;
         let mut options = orbital_compiler::CompilerOptions::from_env();
         options.inline.loader_config.reads = reads.clone();
@@ -268,7 +268,7 @@ pub(crate) fn findings_report(
     services_path: Option<&std::path::Path>,
     program_findings: &[ProgramFinding],
 ) -> anyhow::Result<Report> {
-    findings_report_reading(path, patterns_path, services_path, program_findings, Resolution::Held)
+    findings_report_reading(path, patterns_path, services_path, program_findings, Resolution::Held, &orbital_core::read_set::ReadRecorder::new())
 }
 
 /// Which resolution a report reads: the one held for the program where it was read, or its own.
@@ -285,24 +285,30 @@ fn findings_report_reading(
     services_path: Option<&std::path::Path>,
     program_findings: &[ProgramFinding],
     resolution: Resolution,
+    reads: &orbital_core::read_set::ReadRecorder,
 ) -> anyhow::Result<Report> {
-    let reads = orbital_core::read_set::ReadRecorder::new();
     let _epoch = reads.epoch();
     if let Some(refused) = language_data_finding() {
+        reads.note_unrepeatable("the installed language data");
         return Ok(Report::refused(refused));
     }
-    let extra_patterns = load_extra_patterns(path, patterns_path);
+    let extra_patterns = load_extra_patterns(path, patterns_path, reads);
+    if let Some(services) = services_path {
+        reads.note(services);
+    }
     let service_registry = load_services_registry(services_path)?;
     let mut options = orbital_compiler::CompilerOptions::from_env();
     options.inline.loader_config.reads = reads.clone();
     if let Some(refused) = orbital_compiler::phases::validation::report::discovery_refusal(&options) {
+        reads.note_unrepeatable("the discovery of the installed packages");
         return Ok(Report::refused(refused));
     }
     let held = PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&prepared_key(path, patterns_path, services_path));
     if let Some(prepared) = held.and_then(|cell| cell.get_or_init(|| None).clone()).filter(|prepared| reads.is_current(&prepared.reads)) {
+        reads.replay(&prepared.reads);
         return Ok(prepared_report(&prepared, program_findings));
     }
-    let (content, schema, source_map) = match parsed(path, program_findings, &reads) {
+    let (content, schema, source_map) = match parsed(path, program_findings, reads) {
         Ok(parsed) => parsed,
         Err(refused) => return Ok(refused),
     };
@@ -321,7 +327,7 @@ fn findings_report_reading(
         service_registry,
         program_findings,
     };
-    let held = (resolution == Resolution::Held).then(|| crate::commands::dev::held_resolution(path, &reads)).flatten();
+    let held = (resolution == Resolution::Held).then(|| crate::commands::dev::held_resolution(path, reads)).flatten();
     let mut report = match held {
         Some((program, diagnostics, _)) => validate_held(input, HeldResolution { program, diagnostics: &diagnostics }, &options),
         None => validate_parsed(input, &options),
@@ -370,7 +376,19 @@ pub(crate) fn validation_report(
     deny_warnings: bool,
     program_findings: &[ProgramFinding],
 ) -> anyhow::Result<ValidationJsonOutput> {
-    Ok(json_output(findings_report(path, patterns_path, services_path, program_findings)?, deny_warnings))
+    validation_report_reading(path, patterns_path, services_path, deny_warnings, program_findings, &orbital_core::read_set::ReadRecorder::new())
+}
+
+/// [`validation_report`] noting every file it reads on `reads`.
+pub(crate) fn validation_report_reading(
+    path: &std::path::Path,
+    patterns_path: Option<&std::path::Path>,
+    services_path: Option<&std::path::Path>,
+    deny_warnings: bool,
+    program_findings: &[ProgramFinding],
+    reads: &orbital_core::read_set::ReadRecorder,
+) -> anyhow::Result<ValidationJsonOutput> {
+    Ok(json_output(findings_report_reading(path, patterns_path, services_path, program_findings, Resolution::Held, reads)?, deny_warnings))
 }
 
 #[cfg(test)]
@@ -402,6 +420,46 @@ mod tests {
         assert!(found[0].suggestion.as_deref().unwrap_or("").contains("orb reference appheader"), "{:?}", found[0].suggestion);
         let bare = source_findings(&format!("app Foo\n{BODY}"));
         assert!(bare[0].message.starts_with("the app header declares no `description:`"), "control: a header without a description keeps its own wording");
+    }
+
+    /// What a report of the program at `path` read, recorded as a command that keeps its answer records it.
+    fn read_by_a_report(path: &std::path::Path) -> orbital_core::read_set::ReadSet {
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
+        let reads = orbital_core::read_set::ReadRecorder::new();
+        reads.begin();
+        validation_report_reading(path, None, None, false, &[], &reads).expect("report");
+        reads.end()
+    }
+
+    #[test]
+    fn a_report_records_every_file_that_can_change_it() {
+        let current = |set: &orbital_core::read_set::ReadSet| orbital_core::read_set::ReadRecorder::new().is_current(set);
+        type Change = fn(&std::path::Path);
+        let changes: [(&str, Change); 5] = [
+            ("the program", |dir| std::fs::write(dir.join("foo.lolo"), format!("app Foo [version: \"1.0.0\", description: \"Other\"]\n{BODY}")).unwrap()),
+            ("a catalog's text", |dir| std::fs::write(dir.join("locales/en/Foo.json"), "{\"a\":\"b\"}").unwrap()),
+            ("a new locale", |dir| {
+                std::fs::create_dir_all(dir.join("locales/sl")).unwrap();
+                std::fs::write(dir.join("locales/sl/Foo.json"), "{}").unwrap();
+            }),
+            ("a patterns file that was not there", |dir| std::fs::write(dir.join("patterns.json"), "{}").unwrap()),
+            ("a design system's patterns", |dir| {
+                std::fs::create_dir_all(dir.join("design-system")).unwrap();
+                std::fs::write(dir.join("design-system/patterns.json"), "{}").unwrap();
+            }),
+        ];
+        for (what, change) in changes {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("locales/en")).unwrap();
+            std::fs::write(dir.path().join("locales/en/Foo.json"), "{}").unwrap();
+            let path = dir.path().join("foo.lolo");
+            std::fs::write(&path, format!("app Foo [version: \"1.0.0\", description: \"Desc\", locales: [en]]\n{BODY}")).unwrap();
+            let reads = read_by_a_report(&path);
+            assert_eq!(reads.unrepeatable(), None);
+            assert!(current(&reads), "control: nothing changed before {what}");
+            change(dir.path());
+            assert!(!current(&reads), "{what} changed, so the report does not hold any more");
+        }
     }
 
     /// The program's inline passes while `run` runs on this thread, and what `run` answered.
@@ -448,9 +506,9 @@ mod tests {
         let codes = |r: &Report| (format!("{:?}", r.errors), format!("{:?}", r.warnings));
         for fixture in ["compile-invalid.lolo", "emit-null-literal.lolo", "composed-entity-knob-set.lolo", "composed-entity-knob-unset.lolo"] {
             let (_dir, file) = program_beside_std(fixture);
-            let own = findings_report_reading(&file, None, None, &[], Resolution::Own).expect("report");
+            let own = findings_report_reading(&file, None, None, &[], Resolution::Own, &Default::default()).expect("report");
             crate::commands::dev::resolved_file(&file).expect("the lint reads the program");
-            let (held, inlines) = counting_inlines(|| findings_report_reading(&file, None, None, &[], Resolution::Held).expect("report"));
+            let (held, inlines) = counting_inlines(|| findings_report_reading(&file, None, None, &[], Resolution::Held, &Default::default()).expect("report"));
             assert_eq!(codes(&held), codes(&own), "{fixture}");
             let serving = orbital_core::runtime::memory_release::serving();
             assert_eq!(inlines == 0, !serving, "{fixture}: the report read the held resolution, unless serving");

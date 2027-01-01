@@ -8,14 +8,17 @@
 pub(crate) fn load_extra_patterns(
     schema_path: &std::path::Path,
     explicit_path: Option<&std::path::Path>,
+    reads: &orbital_core::read_set::ReadRecorder,
 ) -> Option<orbital_compiler::ExtraPatterns> {
     use std::collections::{HashMap, HashSet};
 
     let patterns_path = if let Some(p) = explicit_path {
+        reads.note(p);
         if p.exists() {
             p.to_path_buf()
         } else {
             eprintln!("Warning: patterns file not found: {}", p.display());
+            reads.note_unrepeatable("a patterns file that was not read");
             return None;
         }
     } else {
@@ -25,7 +28,7 @@ pub(crate) fn load_extra_patterns(
             schema_dir.join("patterns.json"),
             schema_dir.join("design-system/patterns.json"),
         ];
-        candidates.into_iter().find(|p| p.exists())?
+        candidates.into_iter().inspect(|p| reads.note(p)).find(|p| p.exists())?
     };
 
     // Read and parse patterns.json
@@ -33,6 +36,7 @@ pub(crate) fn load_extra_patterns(
         Ok(c) => c,
         Err(e) => {
             eprintln!("Warning: could not read {}: {}", patterns_path.display(), e);
+            reads.note_unrepeatable("a patterns file that was not read");
             return None;
         }
     };
@@ -45,6 +49,7 @@ pub(crate) fn load_extra_patterns(
                 patterns_path.display(),
                 e
             );
+            reads.note_unrepeatable("a patterns file that was not read");
             return None;
         }
     };
@@ -77,11 +82,7 @@ pub(crate) fn load_extra_patterns(
         return None;
     }
 
-    eprintln!(
-        "Loaded {} extra patterns from {}",
-        types.len(),
-        patterns_path.display()
-    );
+    tracing::debug!(target: orbital_core::logging::ns::CLI, patterns = types.len(), from = %patterns_path.display(), "extra patterns");
 
     Some(orbital_compiler::ExtraPatterns {
         types,
@@ -120,21 +121,14 @@ pub(crate) fn load_services_registry(
     require_language_data()?;
     let Some(path) = explicit_path else {
         let installed = orbital_compiler::embedded::baked_service_registry().clone();
-        eprintln!(
-            "Loaded {} services from the installed @almadar/core",
-            installed.actions.len()
-        );
+        tracing::debug!(target: orbital_core::logging::ns::CLI, services = installed.actions.len(), "services of the installed @almadar/core");
         return Ok(installed);
     };
     let content = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("could not read services registry {}: {e}", path.display()))?;
     let data = orbital_compiler::embedded::parse_service_registry_data(&content)
         .map_err(|e| anyhow::anyhow!("invalid JSON in {}: {e}", path.display()))?;
-    eprintln!(
-        "Loaded {} services from {}",
-        data.actions.len(),
-        path.display()
-    );
+    tracing::debug!(target: orbital_core::logging::ns::CLI, services = data.actions.len(), from = %path.display(), "services");
     Ok(data)
 }
 
@@ -166,10 +160,6 @@ pub(crate) fn load_project_patterns(
     if count == 0 {
         return None;
     }
-    eprintln!(
-        "Loaded {} project component mappings from {}",
-        count,
-        patterns_path.display()
-    );
+    tracing::debug!(target: orbital_core::logging::ns::CLI, mappings = count, from = %patterns_path.display(), "project component mappings");
     Some(json)
 }

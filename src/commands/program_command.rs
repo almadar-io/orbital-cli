@@ -262,7 +262,7 @@ fn cli_programs(cwd: &Path, user_store: &Path) -> anyhow::Result<CliPrograms> {
 }
 
 /// A command program's answer: the process exit code of its status, the body for stdout and the `stderr` text, if any.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CommandAnswer {
     pub(crate) code: i32,
     pub(crate) body: String,
@@ -295,10 +295,56 @@ pub(crate) fn run_command_program(
     argv: &[String],
     cwd: &Path,
 ) -> anyhow::Result<CommandAnswer> {
-    run_command_program_anchored(program, command, argv, cwd, None)
+    let slot = crate::commands::dev::AnswerSlot::of(program, command, argv, cwd);
+    if let Some(answer) = slot.as_ref().and_then(crate::commands::dev::AnswerSlot::current) {
+        return Ok(answer);
+    }
+    let settings = crate::commands::dev::AnswerSlot::settings();
+    let orb = std::env::current_exe().ok().and_then(|orb| Some((orbital_core::read_set::stamp(&orb)?, orb)));
+    let reads = orbital_core::read_set::ReadRecorder::new();
+    reads.begin();
+    let resolved = crate::commands::dev::resolve_command_to_temp(program, &reads)?;
+    let host = states_kept(&resolved.path())?.then(|| {
+        match orb {
+            Some((began, orb)) => {
+                reads.note(&orb);
+                if orbital_core::read_set::stamp(&orb).as_ref() != Some(&began) {
+                    reads.note_unrepeatable("an orb replaced while it ran");
+                }
+            }
+            None => reads.note_unrepeatable("an orb that cannot name its own binary"),
+        }
+        std::sync::Arc::new(crate::commands::program_host::RecordedProgramHost { reads: reads.clone(), running: Default::default() })
+    });
+    let runtime = boot_resolved_command(&resolved, None, host.as_ref())?;
+    let answer = answer_command(&runtime, command, argv, cwd);
+    match (answer.headers.get(KEPT_HEADER).map(String::as_str), host) {
+        (Some(KEPT_BY_READS), Some(host)) => {
+            if host.running.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                reads.note_unrepeatable("a program op still running");
+            }
+            if let Some(slot) = slot {
+                slot.keep(&answer, settings, reads.end());
+            }
+        }
+        (Some(stated), _) => tracing::warn!(target: orbital_core::logging::ns::CLI, command, stated, "orb-kept: only `reads` is known, the answer is not kept"),
+        (None, _) => {}
+    }
+    Ok(answer)
 }
 
+/// Whether the resolved command program at `path` writes the [`KEPT_HEADER`] anywhere: one that never does is not recorded.
+fn states_kept(path: &Path) -> anyhow::Result<bool> {
+    Ok(std::fs::read_to_string(path)?.contains(KEPT_HEADER))
+}
+
+/// A command's program states with this header on an answer that the answer rests only on what the command read, so the
+/// same command line is answered from the store while none of it changed.
+const KEPT_HEADER: &str = "orb-kept";
+const KEPT_BY_READS: &str = "reads";
+
 /// [`run_command_program`] with the program's grants and paths anchored at `anchors` instead of this process's.
+#[cfg(test)]
 pub(crate) fn run_command_program_anchored(
     program: &Path,
     command: &str,
@@ -310,17 +356,28 @@ pub(crate) fn run_command_program_anchored(
     Ok(answer_command(&runtime, command, argv, cwd))
 }
 
+#[cfg(test)]
 fn boot_command_program(
     program: &Path,
     anchors: Option<orbital_core::runtime::os_host::OsAnchors>,
 ) -> anyhow::Result<std::sync::Arc<orbital_shell_rust::host::Host>> {
-    let resolved = crate::commands::dev::resolve_command_to_temp(program)?;
-    let host = orbital_shell_rust::host::SubstratePort(std::sync::Arc::new(
-        crate::commands::program_host::ProgramHost,
-    ));
+    boot_resolved_command(&crate::commands::dev::resolve_command_to_temp(program, &Default::default())?, anchors, None)
+}
+
+/// Boots a resolved command program; with `recorded` the host and that program port record what it reads.
+fn boot_resolved_command(
+    resolved: &crate::commands::dev::ResolvedProgram,
+    anchors: Option<orbital_core::runtime::os_host::OsAnchors>,
+    recorded: Option<&std::sync::Arc<crate::commands::program_host::RecordedProgramHost>>,
+) -> anyhow::Result<std::sync::Arc<orbital_shell_rust::host::Host>> {
+    let host = orbital_shell_rust::host::SubstratePort(match recorded {
+        Some(recorded) => std::sync::Arc::clone(recorded) as std::sync::Arc<dyn orbital_core::effects::executor::SubstrateHandler>,
+        None => std::sync::Arc::new(crate::commands::program_host::ProgramHost),
+    });
     let config = orbital_shell_rust::host::HostConfig {
         substrate: Some(host),
         anchors,
+        reads: recorded.map(|recorded| recorded.reads.clone()),
         halves: orbital_core::runtime::config::ProgramHalves::Whole,
         ..orbital_shell_rust::host::HostConfig::default()
     };
@@ -338,7 +395,7 @@ fn answer_command(
     argv: &[String],
     cwd: &Path,
 ) -> CommandAnswer {
-    let body = serde_json::json!({ "argv": argv, "cwd": cwd.display().to_string() }).to_string();
+    let body = serde_json::json!({ "argv": argv, "cwd": cwd.display().to_string(), "orb": format!("orb {}", crate::version_line()) }).to_string();
     let answer = runtime.deliver_inbound_awaiting(
         &hook_name(command),
         [("content-type", "application/json")],
@@ -763,6 +820,162 @@ orbital EchoOrbital {
         let program = find_command_program("code", &cwd, &store).unwrap().expect("found");
         let answer = run_command_program(&program, "code", &[], &cwd).unwrap();
         assert_eq!(answer.code, 0, "status 200 with no exit is 0");
+    }
+
+    /// Answers the text of the file it is given and when it ran, so a run is told from an answer kept from an earlier one.
+    const READER: &str = r#"app fake-reader [
+  version: "1.0.0",
+  inbound: ["cli-reader"],
+  fs: { "/**": [read] },
+  description: "Answers the text of the file it is given and the instant it ran."
+]
+
+orbital ReaderOrbital {
+  type ReaderArgs = { argv : [string]!, cwd : string! }
+
+  entity ReaderRun [runtime] {
+    id : string!
+    path : string = ""
+  }
+
+  trait Reader -> ReaderRun {
+    initial: ready
+
+    state ready {
+      INIT -> ready
+      READER_CALLED -> reading
+        (set @entity.path (default (array/first (object/get (json/parse @payload.rawBody ReaderArgs) "argv")) ""))
+        (os/read-file (default (array/first (object/get (json/parse @payload.rawBody ReaderArgs) "argv")) "") { key: "text" emit: { success: READER_TEXT, failure: READER_UNREAD } })
+    }
+
+    state reading {
+      INIT -> reading
+      READER_TEXT -> ready
+        (emit READER_ANSWERED { status: 200, body: (str/concat (default (bytes/to-string @payload.value.data) "") " at " @now)HEADERS })
+      READER_UNREAD -> ready
+        (emit READER_ANSWERED { status: 500, body: (str/concat "unread at " @now)HEADERS })
+    }
+
+    listens {
+      READER_CALLED -> inbound "cli-reader" answers READER_ANSWERED {
+        headers : Map string string
+        rawBody : string!
+      }
+      READER_TEXT { value : { data : bytes! }! }
+      READER_UNREAD { error : string }
+    }
+
+    emits {
+      READER_ANSWERED -> internal { status : number! body : string! headers : Map string string }
+      READER_TEXT { value : { data : bytes! }! }
+      READER_UNREAD { error : string }
+    }
+  }
+
+  page boot as ReaderStart -> Reader
+}
+"#;
+
+    const KEPT: &str = r#", headers: { "orb-kept": "reads" }"#;
+
+    /// The reader command installed in a project of its own, its answers stated kept or not, and the file it reads.
+    fn reader(name: &str, headers: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let (cwd, store) = project(name, "cli");
+        let source = cwd.join("node_modules/@fake/cli/behaviors/lolo/cli/atoms/fake-reader.lolo");
+        std::fs::write(&source, READER.replace("HEADERS", headers)).unwrap();
+        let file = cwd.join("read-me.txt");
+        std::fs::write(&file, "one").unwrap();
+        let program = find_command_program("reader", &cwd, &store).unwrap().expect("found");
+        (program, cwd, file)
+    }
+
+    fn read(program: &Path, cwd: &Path, file: &Path) -> String {
+        run_command_program(program, "reader", &[file.display().to_string()], cwd).unwrap().body
+    }
+
+    #[test]
+    fn an_answer_its_program_lets_be_kept_is_given_again_while_nothing_it_read_changed() {
+        let (program, cwd, file) = reader("kept", KEPT);
+        let first = read(&program, &cwd, &file);
+        assert!(first.starts_with("one at "), "{first}");
+        assert_eq!(read(&program, &cwd, &file), first, "nothing changed, so the command did not run again");
+        std::fs::write(&file, "two").unwrap();
+        let changed = read(&program, &cwd, &file);
+        assert!(changed.starts_with("two at "), "the file it read changed: {changed}");
+        assert_eq!(read(&program, &cwd, &file), changed);
+    }
+
+    #[test]
+    fn a_kept_answer_is_dropped_when_its_own_program_changes() {
+        let (program, cwd, file) = reader("kept-program", KEPT);
+        let first = read(&program, &cwd, &file);
+        assert_eq!(read(&program, &cwd, &file), first);
+        std::fs::write(&program, READER.replace("HEADERS", KEPT).replace("\" at \"", "\" on \"")).unwrap();
+        let changed = read(&program, &cwd, &file);
+        assert!(changed.starts_with("one on "), "{changed}");
+    }
+
+    #[test]
+    fn a_kept_answer_that_rests_on_a_missing_file_is_dropped_when_the_file_appears() {
+        let (program, cwd, file) = reader("kept-missing", KEPT);
+        std::fs::remove_file(&file).unwrap();
+        let unread = read(&program, &cwd, &file);
+        assert!(unread.starts_with("unread at "), "{unread}");
+        assert_eq!(read(&program, &cwd, &file), unread);
+        std::fs::write(&file, "here").unwrap();
+        let there = read(&program, &cwd, &file);
+        assert!(there.starts_with("here at "), "{there}");
+    }
+
+    /// The real `orb validate` (std-orb-validate with every rule it composes) over a program of two files: its report is
+    /// kept, and dropped by a change to either file, to the rules' inputs beside it, and to nothing else.
+    #[test]
+    fn the_report_of_orb_validate_is_kept_until_something_it_read_changes() {
+        orbital_compiler::loader::register_source_lowerer(|path, loader, _| crate::lower_lolo_file(path, loader.reads()));
+        let here = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let program = find_command_program("validate", &here, dir.path()).unwrap().expect("std ships orb validate");
+        let part = |title: &str| format!("app part [ version: \"1.0.0\", description: \"{title}\" ]\norbital PartOrbital {{\n  entity PartRow [runtime] {{\n    id : string!\n  }}\n  trait Part -> PartRow [client] {{\n    initial: idle\n    state idle {{\n      INIT -> idle\n    }}\n  }}\n  page \"/part\" -> Part\n}}\n");
+        let main = "app main [ version: \"1.0.0\", description: \"Main\" ]\norbital MainOrbital {\n  uses P from \"./part\"\n  entity MainRow [runtime] {\n    id : string!\n  }\n  trait Main = P.traits.Part { }\n  page \"/\" -> Main\n}\n";
+        std::fs::write(dir.path().join("part.lolo"), part("Part")).unwrap();
+        let file = dir.path().join("main.lolo");
+        std::fs::write(&file, main).unwrap();
+        let argv = [file.display().to_string(), "--json".to_string()];
+        let slot = crate::commands::dev::AnswerSlot::of(&program, "validate", &argv, &here).unwrap();
+        assert!(slot.current().is_none(), "nothing is kept before the first run");
+        let first = run_command_program(&program, "validate", &argv, &here).unwrap();
+        assert!(first.body.contains("\"success\"") && !first.body.contains("LOLO_PARSE_ERROR"), "a report of a program that was read: {first:?}");
+        assert_eq!(slot.current().as_ref(), Some(&first), "the report is kept");
+        std::fs::write(dir.path().join("unrelated.lolo"), "not a program").unwrap();
+        assert_eq!(slot.current().as_ref(), Some(&first), "control: a file nobody read changes nothing");
+        std::fs::write(dir.path().join("part.lolo"), part("Another part")).unwrap();
+        assert!(slot.current().is_none(), "the imported file changed");
+        std::fs::write(dir.path().join("part.lolo"), part("Part")).unwrap();
+        assert_eq!(slot.current().as_ref(), Some(&first), "the same content again is the same input");
+        std::fs::write(&file, main.replace("-> Main\n}", "-> Missing\n}")).unwrap();
+        assert!(slot.current().is_none(), "the program changed");
+        let broken = run_command_program(&program, "validate", &argv, &here).unwrap();
+        assert!(broken.body.contains("\"valid\": false"), "the new report is the new program's: {}", broken.body);
+        assert_eq!(slot.current().as_ref(), Some(&broken), "a report of findings is kept as well");
+    }
+
+    #[test]
+    fn control_an_answer_its_program_does_not_let_be_kept_comes_from_a_run_each_time() {
+        let (program, cwd, file) = reader("not-kept", "");
+        assert_ne!(read(&program, &cwd, &file), read(&program, &cwd, &file));
+    }
+
+    #[test]
+    fn control_an_answer_that_rests_on_something_no_later_check_covers_is_not_kept() {
+        let (program, cwd, file) = reader("kept-unchecked", KEPT);
+        let listing = READER.replace("HEADERS", KEPT).replace("(set @entity.path ", "(os/exists \"/\" { key: \"there\" emit: { success: READER_SEEN, failure: READER_SEEN } })\n        (set @entity.path ")
+            .replace("    state reading {\n      INIT -> reading\n", "    state reading {\n      INIT -> reading\n      READER_SEEN -> reading\n")
+            .replace("      READER_UNREAD { error : string }\n", "      READER_UNREAD { error : string }\n      READER_SEEN { }\n");
+        std::fs::write(&program, listing).unwrap();
+        let path = [file.display().to_string()];
+        let first = run_command_program(&program, "reader", &path, &cwd).unwrap();
+        assert_eq!(first.headers.get("orb-kept").map(String::as_str), Some("reads"), "the program states it: {first:?}");
+        assert_ne!(first.body, read(&program, &cwd, &file), "an ask that is not a file read is not followed");
     }
 
     fn written(answer: &CommandAnswer) -> (String, String) {

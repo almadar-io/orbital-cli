@@ -88,8 +88,8 @@ impl Printed {
 }
 
 /// The lowered program of `source` as a value, keys in declaration order.
-fn orb_value(source: &str, source_path: &str) -> anyhow::Result<serde_json::Value> {
-    Ok(serde_json::to_value(crate::utils::parse_schema_auto(source, source_path)?)?)
+fn orb_value(source: &str, source_path: &str, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<serde_json::Value> {
+    Ok(serde_json::to_value(crate::utils::parse_schema_auto_in(source, source_path, reads)?)?)
 }
 
 /// The program as `.lolo` text.
@@ -1804,7 +1804,7 @@ impl ProgramHost {
     /// `ORB_I18N_*` catalog findings alone, as the full report carries them: the check for a change to catalogs only.
     /// With `prepare: true` (and no `findings`) it answers the report without lint findings and holds the work up to
     /// them for the program's next report, which places the lint's `findings` in it: run beside the lint.
-    fn validation_report(options: &serde_json::Value) -> Result<Value, SubstrateFailure> {
+    fn validation_report(options: &serde_json::Value, reads: &orbital_core::read_set::ReadRecorder) -> Result<Value, SubstrateFailure> {
         let op = "program/validate";
         let path = options
             .get("path")
@@ -1821,6 +1821,9 @@ impl ProgramHost {
             if !["report", "path", "denyWarnings", "patterns", "services", "findings", "catalogs", "prepare"].contains(&key.as_str()) {
                 return Err(failure(format!("{op}: unsupported option \"{key}\" with `report`")));
             }
+        }
+        if flag("catalogs")? || flag("prepare")? {
+            reads.note_unrepeatable(op);
         }
         if flag("catalogs")? {
             if let Some(other) = ["patterns", "services", "findings"].into_iter().find(|key| !matches!(options.get(*key), None | Some(serde_json::Value::Null))) {
@@ -1848,12 +1851,13 @@ impl ProgramHost {
                 .map_err(|e| failure(format!("{op}: {e}")))?;
             return serialized(&report);
         }
-        let report = crate::utils::validation::validation_report(
+        let report = crate::utils::validation::validation_report_reading(
             path,
             patterns.as_deref(),
             services.as_deref(),
             flag("denyWarnings")?,
             &findings,
+            reads,
         )
             .map_err(|e| failure(format!("{op}: {e}")))?;
         serialized(&report)
@@ -2028,12 +2032,13 @@ impl ProgramHost {
         from_json(generate_in_child(options).map_err(|e| failure(format!("program/eval: {e}")))?)
     }
 
-    fn read(&self, text: &str) -> Result<Value, SubstrateFailure> {
+    fn read(&self, text: &str, reads: &orbital_core::read_set::ReadRecorder) -> Result<Value, SubstrateFailure> {
         let scratch = Scratch::new("almadar-program")?;
         let path = scratch.write("program.lolo", text)?;
-        match orb_value(text, &path.display().to_string()) {
+        match orb_value(text, &path.display().to_string(), reads) {
             Ok(json) => from_json(json),
             Err(lowering) => {
+                reads.note_unrepeatable("program/read: a text that does not lower");
                 let report =
                     crate::utils::validation::validation_report(&path, None, None, true, &[])
                         .map_err(|e| failure(format!("program/read: {e}")))?;
@@ -2890,6 +2895,54 @@ impl SubstrateHandler for ProgramHost {
     }
 
     fn run(&self, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure> {
+        self.run_reading(op, args, &orbital_core::read_set::ReadRecorder::new())
+    }
+
+    fn resolved_program(&self, path: &str) -> Result<(orbital_core::OrbitalSchema, std::collections::HashMap<String, orbital_core::OrbitalSchema>), SubstrateFailure> {
+        let answer = resolved_program(Path::new(path)).map_err(|e| failure(format!("program/open: {e}")));
+        release_transients();
+        answer
+    }
+}
+
+/// The program host of a command whose answer may be kept: what each op reads is recorded on `reads`.
+pub(crate) struct RecordedProgramHost {
+    pub(crate) reads: orbital_core::read_set::ReadRecorder,
+    /// Ops begun and not ended.
+    pub(crate) running: std::sync::atomic::AtomicUsize,
+}
+
+impl SubstrateHandler for RecordedProgramHost {
+    fn held_bytes(&self) -> u64 {
+        ProgramHost.held_bytes()
+    }
+
+    fn run(&self, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure> {
+        // Ops run side by side, and a recording is one thread of control: each has its own, counted into the command's.
+        self.running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let reads = orbital_core::read_set::ReadRecorder::new();
+        reads.begin();
+        let answer = ProgramHost.run_reading(op, args, &reads);
+        if answer.is_err() {
+            reads.note_unrepeatable("a program op that failed");
+        }
+        self.reads.replay(&reads.end());
+        self.running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        answer
+    }
+
+    fn follows_reads(&self, _op: &str) -> bool {
+        true
+    }
+
+    fn resolved_program(&self, path: &str) -> Result<(orbital_core::OrbitalSchema, std::collections::HashMap<String, orbital_core::OrbitalSchema>), SubstrateFailure> {
+        self.reads.note_unrepeatable("program/open");
+        ProgramHost.resolved_program(path)
+    }
+}
+
+impl ProgramHost {
+    fn run_reading(&self, op: &str, args: &[Value], reads: &orbital_core::read_set::ReadRecorder) -> Result<Value, SubstrateFailure> {
         // The kernel's `judgedPath` is read in place of `behavior`, and is no part of the value answered about.
         let mut value = match op {
             "behavior/describe" | "behavior/source" | "behavior/resolve" => args.first().map(to_json).unwrap_or_default(),
@@ -2900,9 +2953,9 @@ impl SubstrateHandler for ProgramHost {
             (Some(judged), Some(written)) => from_json(value.clone()).and_then(|stripped| {
                 let mut args = args.to_vec();
                 args[0] = stripped;
-                reflect::with_judged(written, judged.to_string(), || self.run_op(op, &args))
+                reflect::with_judged(written, judged.to_string(), || self.run_op(op, &args, reads))
             }),
-            _ => self.run_op(op, args),
+            _ => self.run_op(op, args, reads),
         };
         if releases_after(op) {
             release_transients();
@@ -2910,15 +2963,51 @@ impl SubstrateHandler for ProgramHost {
         answer
     }
 
-    fn resolved_program(&self, path: &str) -> Result<(orbital_core::OrbitalSchema, std::collections::HashMap<String, orbital_core::OrbitalSchema>), SubstrateFailure> {
-        let answer = resolved_program(Path::new(path)).map_err(|e| failure(format!("program/open: {e}")));
-        release_transients();
-        answer
+    /// The program named by an op's `path` option counted as read, with every file its resolution reads.
+    fn note_program(args: &[Value], reads: &orbital_core::read_set::ReadRecorder) {
+        let path = args.get(1).map(to_json).and_then(|options| options.get("path").and_then(serde_json::Value::as_str).map(PathBuf::from));
+        if let Some(path) = path {
+            reads.note(&path);
+            if super::dev::resolved_file_in(&path, false, reads).is_err() {
+                reads.note_unrepeatable("a program that did not resolve");
+            }
+        }
     }
-}
 
-impl ProgramHost {
-    fn run_op(&self, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure> {
+    /// Answers `op`, its reads counted on `reads`; an op whose reads are not followed is counted as one no later check covers.
+    fn run_op(&self, op: &str, args: &[Value], reads: &orbital_core::read_set::ReadRecorder) -> Result<Value, SubstrateFailure> {
+        match op {
+            "program/read" if option_flag(args.get(1), "resolve") == Some(true) => {
+                Self::note_program(args, reads);
+                let answer = self.answer_op(op, args, reads);
+                let mut guests = Vec::new();
+                if let Ok(Value::Object(fields)) = &answer {
+                    fields.get("program").into_iter().for_each(|program| guest_specs(program, &mut guests));
+                }
+                let options = args.get(1).map(to_json).unwrap_or_default();
+                if option_flag(args.get(1), "guests") == Some(true) && !guests.is_empty() || options.get("guestPaths").is_some() || options.get("output").is_some() {
+                    reads.note_unrepeatable("program/read: the guests a program opens, or a written file");
+                }
+                answer
+            }
+            "program/read" if option_flag(args.get(1), "references") == Some(true) || (option_flag(args.get(1), "stamp") == Some(true) && args.get(1).map(to_json).is_some_and(|o| ["prior", "imports", "output"].iter().all(|k| o.get(*k).is_none()))) => {
+                Self::note_program(args, reads);
+                self.answer_op(op, args, reads)
+            }
+            "program/read" if args.len() == 1 || option_flag(args.get(1), "findings") == Some(true) => self.answer_op(op, args, reads),
+            "program/prove" | "program/os-grants" => {
+                Self::note_program(args, reads);
+                self.answer_op(op, args, reads)
+            }
+            "program/validate" if option_flag(args.get(1), "report") == Some(true) => self.answer_op(op, args, reads),
+            _ => {
+                reads.note_unrepeatable(op);
+                self.answer_op(op, args, reads)
+            }
+        }
+    }
+
+    fn answer_op(&self, op: &str, args: &[Value], reads: &orbital_core::read_set::ReadRecorder) -> Result<Value, SubstrateFailure> {
         match op {
             "program/read" => {
                 let inspection = ProgramReadInspection::read(args.get(1)).map_err(refused)?;
@@ -2961,7 +3050,7 @@ impl ProgramHost {
                         Self::read_references(&to_json(&args[1]), &inspection)
                     }
                     Some(Value::String(_)) if inspection.stamp == Some(true) => Self::read_stamped(&to_json(&args[1]), &inspection),
-                    Some(Value::String(text)) => self.read(text),
+                    Some(Value::String(text)) => self.read(text, reads),
                     _ => Err(failure("program/read: expected .lolo text")),
                 }
             }
@@ -2972,7 +3061,7 @@ impl ProgramHost {
             },
             "program/prove" => Self::prove(args),
             "program/os-grants" => Self::os_grants(args),
-            "program/validate" if option_flag(args.get(1), "report") == Some(true) => Self::validation_report(&to_json(&args[1])),
+            "program/validate" if option_flag(args.get(1), "report") == Some(true) => Self::validation_report(&to_json(&args[1]), reads),
             "program/validate" => self.validate(program_arg(op, args.first())?, args.get(1)),
             "behavior/catalog" => Self::catalog(args.first(), args.get(1)),
             "behavior/describe" => Self::describe(op, args.first(), args.get(1)),
@@ -3050,7 +3139,7 @@ orbital NoteOrbital {
 
     /// The canonical `.orb` text of `source`: the bytes `orb emit orb --output <file>` writes, from the live `orb_value` path.
     fn orb_text(source: &str, source_path: &str) -> String {
-        let value = orb_value(source, source_path).unwrap();
+        let value = orb_value(source, source_path, &Default::default()).unwrap();
         serde_json::to_string_pretty(&orbital_core::util::canonical_json(&value)).unwrap()
     }
 
@@ -4384,7 +4473,7 @@ orbital O {
             "(render-ui main { type: \"typography\", content: @entity.text })",
             "(render-ui main { type: \"typography\", content: @entity.text })\n        (render-ui main { type: \"typography\", content: @entity.text })",
         );
-        let program = orb_value(&repeated, "note.lolo").expect("lowers");
+        let program = orb_value(&repeated, "note.lolo", &Default::default()).expect("lowers");
         let document = orbital_core::json_value::program_document(&crate::utils::parse_schema_auto(&repeated, "note.lolo").unwrap()).unwrap();
         assert!(document.contains("\"$def\""), "the fixture repeats a part");
         let answer = json(&ProgramHost.run("program/validate", &[from_json(program).unwrap()]).expect("validates"));
