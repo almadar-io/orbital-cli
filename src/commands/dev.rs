@@ -389,7 +389,7 @@ struct DerivedLazyCache {
 /// Toolchain folders unused this long are removed: another binary (the release `orb` beside `orb-dev`) keeps its own.
 const LAZY_TOOLCHAIN_TTL: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
-/// The file in a toolchain folder naming the binary that wrote it.
+/// The file in a toolchain folder naming who wrote it, a [`FolderWriter`].
 const LAZY_BINARY_MARK: &str = "binary";
 
 /// The key naming this binary's compiler code and language data: its lazy cache folder.
@@ -401,6 +401,25 @@ fn toolchain_key() -> Option<String> {
     Some(hasher.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect())
 }
 
+/// Who wrote a toolchain folder: the binary, its compiler code, and where the language data it ran with is installed.
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+struct FolderWriter {
+    binary: PathBuf,
+    code: String,
+    data: PathBuf,
+}
+
+impl FolderWriter {
+    fn new(binary: &Path, code: &str, data: &Path) -> Self {
+        Self { binary: binary.into(), code: code.into(), data: data.into() }
+    }
+
+    /// Whether this writer never reads again what `other` wrote under another toolchain.
+    fn replaces(&self, other: &Self) -> bool {
+        self.binary == other.binary && (self.code != other.code || self.data == other.data)
+    }
+}
+
 impl DerivedLazyCache {
     fn in_dir(root: &Path, toolchain: &str) -> Self {
         Self { dir: root.join(toolchain) }
@@ -409,26 +428,29 @@ impl DerivedLazyCache {
     /// The cache of this binary and language data; `None` when they cannot be identified.
     fn for_toolchain() -> Option<Self> {
         let toolchain = toolchain_key()?;
-        let binary = std::env::current_exe().ok()?;
-        Some(Self::open(&derived_dir().join("lazy"), &toolchain, &binary))
+        let data = &orbital_core::language_data::language_data().ok()?.root;
+        let data = std::fs::canonicalize(data).unwrap_or_else(|_| data.clone());
+        let writer = FolderWriter::new(&std::env::current_exe().ok()?, orbital_compiler::COMPILER_CODE_HASH, &data);
+        Some(Self::open(&derived_dir().join("lazy"), &toolchain, &writer))
     }
 
-    /// The folder for `toolchain` under `root`, marked as written by `binary`: a folder another toolchain of the same
-    /// binary wrote is removed (a rebuilt binary never reads it again), and any other folder unused for the TTL.
-    fn open(root: &Path, toolchain: &str, binary: &Path) -> Self {
-        let marker = binary.to_string_lossy();
+    /// The folder for `toolchain` under `root`, marked as written by `writer`: a folder it replaces is removed, and any
+    /// other folder unused for the TTL.
+    fn open(root: &Path, toolchain: &str, writer: &FolderWriter) -> Self {
         for folder in std::fs::read_dir(root).into_iter().flatten().flatten() {
             if folder.file_name().to_string_lossy() == toolchain {
                 continue;
             }
-            let same_binary = std::fs::read_to_string(folder.path().join(LAZY_BINARY_MARK)).is_ok_and(|wrote| wrote == marker);
+            let mark = std::fs::read_to_string(folder.path().join(LAZY_BINARY_MARK)).ok();
+            let replaced = mark.and_then(|mark| orbital_core::json_value::from_json_str::<FolderWriter>(&mark).ok()).is_some_and(|wrote| writer.replaces(&wrote));
             let unused = folder.metadata().and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age > LAZY_TOOLCHAIN_TTL);
-            if same_binary || unused {
+            if replaced || unused {
                 let _ = std::fs::remove_dir_all(folder.path());
             }
         }
         let cache = Self::in_dir(root, toolchain);
-        if let Err(e) = cache.write(LAZY_BINARY_MARK, marker.as_bytes()) {
+        let mark = serde_json::to_vec(writer).unwrap_or_default();
+        if let Err(e) = cache.write(LAZY_BINARY_MARK, &mark) {
             tracing::debug!(target: "almadar:cli:resolve-cache", dir = %cache.dir.display(), error = %e, "lazy cache: binary mark not written");
         }
         cache
@@ -1327,7 +1349,7 @@ mod tests {
     #[test]
     fn a_new_toolchain_folder_replaces_the_folders_the_same_binary_wrote() {
         let root = tempfile::tempdir().unwrap();
-        let dev = Path::new("/bin/orb-dev.bin");
+        let dev = &FolderWriter::new(Path::new("/bin/orb-dev.bin"), "code-1", Path::new("/a/core"));
         DerivedLazyCache::open(root.path(), "build-1", dev).put("slot-1", "key-1", cached("Late").as_ref());
         DerivedLazyCache::open(root.path(), "build-2", dev);
         assert!(!root.path().join("build-1").exists(), "the same binary's older folder is removed");
@@ -1335,11 +1357,27 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_the_same_binary_wrote_for_another_project_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let dev = Path::new("/bin/orb-dev.bin");
+        let (here, there) = (FolderWriter::new(dev, "code-1", Path::new("/a/core")), FolderWriter::new(dev, "code-1", Path::new("/b/core")));
+        DerivedLazyCache::open(root.path(), "here-1", &here).put("slot-1", "key-1", cached("Late").as_ref());
+        DerivedLazyCache::open(root.path(), "there-1", &there);
+        assert!(DerivedLazyCache::open(root.path(), "here-1", &here).get("key-1").is_some(), "a run in another project removes nothing of this one");
+        assert!(root.path().join("there-1").exists());
+        DerivedLazyCache::open(root.path(), "here-2", &here);
+        assert!(!root.path().join("here-1").exists(), "this project's language data changed");
+        assert!(root.path().join("there-1").exists());
+        DerivedLazyCache::open(root.path(), "here-3", &FolderWriter::new(dev, "code-2", Path::new("/a/core")));
+        assert!(!root.path().join("here-2").exists() && !root.path().join("there-1").exists(), "the binary was rebuilt");
+    }
+
+    #[test]
     fn control_another_binarys_folder_and_an_unmarked_folder_stay() {
         let root = tempfile::tempdir().unwrap();
-        DerivedLazyCache::open(root.path(), "release-1", Path::new("/bin/orb")).put("slot-1", "key-1", cached("Late").as_ref());
+        DerivedLazyCache::open(root.path(), "release-1", &FolderWriter::new(Path::new("/bin/orb"), "code-1", Path::new("/a/core"))).put("slot-1", "key-1", cached("Late").as_ref());
         std::fs::create_dir_all(root.path().join("unmarked")).unwrap();
-        DerivedLazyCache::open(root.path(), "build-1", Path::new("/bin/orb-dev.bin"));
+        DerivedLazyCache::open(root.path(), "build-1", &FolderWriter::new(Path::new("/bin/orb-dev.bin"), "code-1", Path::new("/a/core")));
         assert!(root.path().join("release-1").exists(), "another binary keeps its folder");
         assert!(root.path().join("unmarked").exists(), "a folder that names no binary waits for the TTL");
     }
@@ -1347,7 +1385,7 @@ mod tests {
     #[test]
     fn edge_reopening_the_current_toolchain_keeps_its_entries() {
         let root = tempfile::tempdir().unwrap();
-        let dev = Path::new("/bin/orb-dev.bin");
+        let dev = &FolderWriter::new(Path::new("/bin/orb-dev.bin"), "code-1", Path::new("/a/core"));
         DerivedLazyCache::open(root.path(), "build-1", dev).put("slot-1", "key-1", cached("Late").as_ref());
         assert!(DerivedLazyCache::open(root.path(), "build-1", dev).get("key-1").is_some());
     }
