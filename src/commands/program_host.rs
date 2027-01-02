@@ -1546,9 +1546,12 @@ fn generate_answer(report: &orbital_compiler::mixed::CompileReport, web_client: 
 fn resolve_parsed_with_lazy(
     schema: orbital_core::OrbitalSchema,
     path: &Path,
+    reads: &orbital_core::read_set::ReadRecorder,
 ) -> anyhow::Result<(orbital_core::OrbitalSchema, Vec<orbital_compiler::phases::lazy::ResolvedLazy>)> {
     use orbital_compiler::{phases::lazy::resolve_program_with_path, CompilerOptions};
-    resolve_program_with_path(schema, &CompilerOptions::from_env(), Some(path))
+    let mut options = CompilerOptions::from_env();
+    options.inline.loader_config.reads = reads.clone();
+    resolve_program_with_path(schema, &options, Some(path))
         .map(|(schema, lazy, _)| (schema, lazy))
         .map_err(|e| anyhow::anyhow!("Failed to resolve {}: {}", path.display(), e))
 }
@@ -1571,7 +1574,7 @@ fn resolve_with_step_config_at(path: &Path, source: &Path, steps: &[serde_json::
 /// A program handed as a copy at `path`, resolved for a replay: its imports resolve against the copy (an atom that names
 /// its own behavior must not import itself), and its `locales/` catalogs come from beside `source`, its own file.
 fn resolve_for_replay(program: orbital_core::OrbitalSchema, path: &Path, source: &Path) -> anyhow::Result<orbital_core::OrbitalSchema> {
-    Ok(resolve_for_replay_with_lazy(program, path, source)?.0)
+    Ok(resolve_for_replay_with_lazy(program, path, source, &orbital_core::read_set::ReadRecorder::new())?.0)
 }
 
 /// [`resolve_for_replay`] with the program's `uses lazy` children, which the replay's kernel mounts on first need (EXEC-LOAD-2).
@@ -1579,10 +1582,11 @@ fn resolve_for_replay_with_lazy(
     program: orbital_core::OrbitalSchema,
     path: &Path,
     source: &Path,
+    reads: &orbital_core::read_set::ReadRecorder,
 ) -> anyhow::Result<(orbital_core::OrbitalSchema, Vec<orbital_compiler::phases::lazy::ResolvedLazy>)> {
-    let (mut resolved, lazy) = resolve_parsed_with_lazy(program, path)?;
+    let (mut resolved, lazy) = resolve_parsed_with_lazy(program, path, reads)?;
     if source != path && resolved.locales.as_ref().is_some_and(|locales| !locales.is_empty()) {
-        let catalogs = replay_catalogs(&mut resolved, path, source)?;
+        let catalogs = replay_catalogs(&mut resolved, path, source, reads)?;
         resolved.messages = Some(catalogs);
     }
     Ok((resolved, lazy))
@@ -1594,13 +1598,14 @@ fn replay_catalogs(
     resolved: &mut orbital_core::OrbitalSchema,
     path: &Path,
     source: &Path,
+    reads: &orbital_core::read_set::ReadRecorder,
 ) -> anyhow::Result<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>> {
     let sources = resolved.metadata.as_mut().and_then(|m| m.message_sources.take());
     let part = |resolved: &mut orbital_core::OrbitalSchema, own: bool, at: &Path| -> anyhow::Result<_> {
         if let Some(metadata) = resolved.metadata.as_mut() {
             metadata.message_sources = sources.as_ref().map(|all| all.iter().filter(|(_, dir)| (dir.as_str() == ".") == own).map(|(n, d)| (n.clone(), d.clone())).collect());
         }
-        orbital_compiler::phases::messages::merged_catalogs(resolved, at.parent().unwrap_or(Path::new(".")), &orbital_core::read_set::ReadRecorder::new())
+        orbital_compiler::phases::messages::merged_catalogs(resolved, at.parent().unwrap_or(Path::new(".")), reads)
             .map_err(|e| anyhow::anyhow!("the catalogs beside {}: {e}", at.display()))
     };
     let mut merged = part(resolved, false, path)?;
@@ -1647,7 +1652,7 @@ struct CascadeOptions {
 /// Replays `steps` on the program at `path` (`orb execute --steps`); `live` answers their os/* and http asks on the
 /// native program host instead of leaving keyed ones pending (G-ORB-459).
 /// `keep_states` keeps every trait's state and every executed trait's entity on each step, which only the raw report prints.
-fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, options: CascadeOptions) -> anyhow::Result<orbital_core::step_replay::StepReport> {
+fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, options: CascadeOptions, reads: &orbital_core::read_set::ReadRecorder) -> anyhow::Result<orbital_core::step_replay::StepReport> {
     let CascadeOptions { live, cost, keep_states, memory_store, entity_after } = options;
     use orbital_core::runtime::{EntitySource, InMemoryEntityCache, RuntimeKernel};
     use orbital_core::step_replay::{play_steps, replay_dispatch, trait_definitions, with_step_config, ReplayParts, StepAnswers, StepClock, StepCredentials, StepSetup};
@@ -1655,13 +1660,14 @@ fn run_cascade(path: &Path, source: &Path, steps: &serde_json::Value, options: C
     let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("Failed to read {}: {e}", path.display()))?;
     let text = with_step_config(&text, steps).map_err(|e| anyhow::anyhow!(e))?.unwrap_or(text);
     let program = parsed_text(&text, path)?;
-    let (mut resolved, mut lazy) = resolve_for_replay_with_lazy(program.clone(), path, source)?;
+    let (mut resolved, mut lazy) = resolve_for_replay_with_lazy(program.clone(), path, source, reads)?;
     if memory_store {
         without_store_drivers(&mut resolved);
         lazy_without_store_drivers(&mut lazy);
     }
     let defs = trait_definitions(&resolved);
     let clock = StepClock::new();
+    clock.start(steps);
     let live_host = if live {
         let files = crate::commands::dev::resolve_schema_to_temp(program, path)?;
         let config = orbital_shell_rust::host::HostConfig {
@@ -2562,6 +2568,7 @@ impl ProgramHost {
         program: serde_json::Value,
         requests: Option<&Value>,
         options: Option<&Value>,
+        reads: &orbital_core::read_set::ReadRecorder,
     ) -> Result<Value, SubstrateFailure> {
         let op = "program/step";
         let requests = match requests.map(to_json) {
@@ -2704,7 +2711,15 @@ impl ProgramHost {
         if memory_store && live {
             return Err(failure(format!("{op}: options.store \"memory\" keeps a replay's rows in memory; a live run uses the program's own store")));
         }
-        let report = run_cascade(&path, &source, &steps, CascadeOptions { live, cost, keep_states: raw, memory_store, entity_after })
+        let resolving = orbital_core::read_set::ReadRecorder::new();
+        resolving.begin();
+        let taken = orbital_core::machine_facts::taken();
+        let report = run_cascade(&path, &source, &steps, CascadeOptions { live, cost, keep_states: raw, memory_store, entity_after }, &resolving);
+        reads.replay_outside(&resolving.end(), &scratch.0);
+        if live || cost || orbital_core::machine_facts::taken() != taken {
+            reads.note_unrepeatable("program/step: a fact of this machine");
+        }
+        let report = report
         .map_err(|e| failure(format!("{op}: {e}")))?;
         if raw {
             return from_json(serde_json::to_value(report).map_err(|e| failure(format!("{op}: {e}")))?);
@@ -2733,6 +2748,7 @@ impl ProgramHost {
             )));
         }
         let renderer = if render {
+            reads.note_unrepeatable("program/step: a drawing");
             let mut schema = resolve_with_step_config_at(&path, &source, steps.as_array().map(Vec::as_slice).unwrap_or_default())
                 .map_err(|e| failure(format!("{op}: {e}")))?;
             if memory_store {
@@ -3000,6 +3016,7 @@ impl ProgramHost {
                 self.answer_op(op, args, reads)
             }
             "program/validate" if option_flag(args.get(1), "report") == Some(true) => self.answer_op(op, args, reads),
+            "program/step" => self.answer_op(op, args, reads),
             _ => {
                 reads.note_unrepeatable(op);
                 self.answer_op(op, args, reads)
@@ -3089,7 +3106,7 @@ impl ProgramHost {
             "program/compose" => self.compose(args),
             "program/eval" if has_option(args.get(1), "generate") => Self::eval_generate(&to_json(&args[1])),
             "program/eval" => self.eval(program_arg(op, args.first())?, args.get(1)),
-            "program/step" => self.step(program_arg(op, args.first())?, args.get(1), args.get(2)),
+            "program/step" => self.step(program_arg(op, args.first())?, args.get(1), args.get(2), reads),
             "behavior/dependencies" => self.dependencies(program_arg(op, args.first())?),
             other => Err(failure(format!(
                 "{other}: not an op the native program host answers"
@@ -4876,7 +4893,7 @@ orbital O {
         let dir = tempfile::tempdir().expect("tempdir");
         let orb = dir.path().join("program.orb");
         std::fs::write(&orb, json(&program).to_string()).unwrap();
-        let expected = serde_json::to_value(run_cascade(&orb, &orb, &steps, CascadeOptions { live: false, cost: false, keep_states: true, memory_store: false, entity_after: true }).expect("execute --steps")).unwrap();
+        let expected = serde_json::to_value(run_cascade(&orb, &orb, &steps, CascadeOptions { live: false, cost: false, keep_states: true, memory_store: false, entity_after: true }, &orbital_core::read_set::ReadRecorder::new()).expect("execute --steps")).unwrap();
         assert_eq!(answer, expected);
         assert_eq!(answer["success"], true, "{answer}");
     }
@@ -6036,7 +6053,7 @@ orbital PairOrbital {
             "_metadata": { "messageSources": { "tiny": ".", "dep": "../dep" } }
         }))
         .unwrap();
-        let catalogs = replay_catalogs(&mut resolved, &root.join("copy/program.orb"), &root.join("src/a/tiny.lolo")).unwrap();
+        let catalogs = replay_catalogs(&mut resolved, &root.join("copy/program.orb"), &root.join("src/a/tiny.lolo"), &orbital_core::read_set::ReadRecorder::new()).unwrap();
         assert_eq!(catalogs["en"]["dep:all"], "All", "the imported behavior's catalog: {catalogs:?}");
         assert_eq!(catalogs["en"]["tiny:hello"], "Hi", "control: the program's own catalog still comes from beside the source: {catalogs:?}");
         assert!(!catalogs["en"].contains_key("dep:missing"), "control: nothing is invented");

@@ -991,6 +991,235 @@ orbital ReaderOrbital {
         assert_ne!(first.body, read(&program, &cwd, &file), "an ask that is not a file read is not followed");
     }
 
+    /// Steps the program in the file it is given with one `program/step` request and states the answer kept.
+    const STEPPER: &str = r#"app fake-stepper [
+  version: "1.0.0",
+  inbound: ["cli-stepper"],
+  fs: { "/**": [read] },
+  description: "Steps the program in the file it is given."
+]
+
+orbital StepperOrbital {
+  type StepperArgs = { argv : [string]!, cwd : string! }
+  type StepperResult = { transitionFired : boolean! }
+  type StepperPlayed = { trait : string!, result : StepperResult! }
+
+  entity StepperRun [runtime] {
+    id : string!
+    path : string = ""
+  }
+
+  trait Stepper -> StepperRun {
+    initial: ready
+
+    state ready {
+      INIT -> ready
+      STEPPER_CALLED -> reading
+        (set @entity.path (default (array/first (object/get (json/parse @payload.rawBody StepperArgs) "argv")) ""))
+        (os/read-file (default (array/first (object/get (json/parse @payload.rawBody StepperArgs) "argv")) "") { key: "text" emit: { success: STEPPER_TEXT, failure: STEPPER_FAILED } })
+    }
+
+    state reading {
+      INIT -> reading
+      STEPPER_TEXT -> reading
+        (program/read (default (bytes/to-string @payload.value.data) "") { key: "program" emit: { success: STEPPER_PROGRAM, failure: STEPPER_FAILED } })
+      STEPPER_PROGRAM -> reading
+        (program/step @payload.value [REQUEST] { key: "steps" emit: { success: STEPPER_STEPPED, failure: STEPPER_FAILED } source: @entity.path OPTIONS })
+      STEPPER_STEPPED -> ready
+        (emit STEPPER_ANSWERED { status: 200, body: (json/stringify @payload.value), headers: { "orb-kept": "reads" } })
+      STEPPER_FAILED -> ready
+        (emit STEPPER_ANSWERED { status: 500, body: (default @payload.error "") })
+    }
+
+    listens {
+      STEPPER_CALLED -> inbound "cli-stepper" answers STEPPER_ANSWERED {
+        headers : Map string string
+        rawBody : string!
+      }
+      STEPPER_TEXT { value : { data : bytes! }! }
+      STEPPER_PROGRAM { value : SExpr! }
+      STEPPER_STEPPED { value : [StepperPlayed]! }
+      STEPPER_FAILED { error : string }
+    }
+
+    emits {
+      STEPPER_ANSWERED -> internal { status : number! body : string! headers : Map string string }
+      STEPPER_TEXT { value : { data : bytes! }! }
+      STEPPER_PROGRAM { value : SExpr! }
+      STEPPER_STEPPED { value : [StepperPlayed]! }
+      STEPPER_FAILED { error : string }
+    }
+  }
+
+  page boot as StepperStart -> Stepper
+}
+"#;
+
+    const STEPPED: &str = r#"app stepped [
+  version: "1.0.0",
+  description: "The program stepped."
+]
+
+orbital O {
+  entity E [runtime] {
+    id : string!
+    text : string = ""
+    n : number = 0
+  }
+
+  trait T -> E {
+    initial: idle
+
+    state idle {
+      ARMS
+    }
+  }
+
+  page "/" -> T
+}
+"#;
+
+    const STEPPED_ROW: &str = r#"app stepped [
+  version: "1.0.0",
+  description: "Makes one row."
+]
+
+orbital O {
+  entity Row [persistent: rows] {
+    @create (= 1 1)
+    @read (= 1 1)
+    id : string!
+    text : string = ""
+  }
+
+  trait T -> Row {
+    initial: idle
+
+    state idle {
+      ARMS
+    }
+  }
+
+  page "/" -> T
+}
+"#;
+
+    /// A step at a stated time, as `orb goldens` plays every one.
+    const PLAIN: &str = r#"{ orbital: "O", trait: "T", from: "idle", event: "INIT", payload: {}, now: 1800000000000 }"#;
+    const NO_TIME: &str = r#"{ orbital: "O", trait: "T", from: "idle", event: "INIT", payload: {} }"#;
+
+    fn arms(source: &str, effect: &str) -> String {
+        source.replace("ARMS", &format!("INIT -> idle\n        {effect}"))
+    }
+
+    /// The stepper command installed in a project of its own, and the file holding the program it steps.
+    fn stepper(name: &str, stepped: &str, request: &str, options: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let (cwd, store) = project(name, "cli");
+        let source = cwd.join("node_modules/@fake/cli/behaviors/lolo/cli/atoms/fake-stepper.lolo");
+        std::fs::write(&source, STEPPER.replace("REQUEST", request).replace("OPTIONS", options)).unwrap();
+        let file = cwd.join("stepped.lolo");
+        std::fs::write(&file, stepped).unwrap();
+        let program = find_command_program("stepper", &cwd, &store).unwrap().expect("found");
+        (program, cwd, file)
+    }
+
+    fn stepper_slot(program: &Path, cwd: &Path, file: &Path) -> crate::commands::dev::AnswerSlot {
+        crate::commands::dev::AnswerSlot::of(program, "stepper", &[file.display().to_string()], cwd).unwrap()
+    }
+
+    /// Runs the stepper, whose step fires and whose program states it kept; `true` once the store holds its answer. Facts of
+    /// the machine are counted for the whole process, so a test beside this one can hold an answer back: it is asked again.
+    fn run_stepper((program, cwd, file): &(PathBuf, PathBuf, PathBuf)) -> bool {
+        let slot = stepper_slot(program, cwd, file);
+        (0..20).any(|_| {
+            let answer = run_command_program(program, "stepper", &[file.display().to_string()], cwd).unwrap();
+            assert!(answer.body.contains("\"transitionFired\":true"), "the step ran and fired: {answer:?}");
+            assert_eq!(answer.headers.get("orb-kept").map(String::as_str), Some("reads"), "{answer:?}");
+            slot.current().inspect(|kept| assert_eq!(kept, &answer)).is_some()
+        })
+    }
+
+    #[test]
+    fn a_step_that_reads_no_clock_and_draws_nothing_is_answered_from_the_store() {
+        let at = stepper("step-pure", &arms(STEPPED, "(set @entity.text \"on\")"), PLAIN, "");
+        assert!(run_stepper(&at), "the step's reads are the record");
+        let (program, cwd, file) = &at;
+        let held = stepper_slot(program, cwd, file).current().expect("kept");
+        assert_eq!(run_command_program(program, "stepper", &[file.display().to_string()], cwd).unwrap(), held);
+        std::fs::write(file, arms(STEPPED, "(set @entity.text \"off\")")).unwrap();
+        assert!(stepper_slot(program, cwd, file).current().is_none(), "control: the stepped program changed");
+    }
+
+    #[test]
+    fn a_step_is_kept_only_when_its_time_is_stated() {
+        let effect = arms(STEPPED, "(set @entity.text (str/concat \"\" @now \" \" (time/now)))");
+        assert!(run_stepper(&stepper("step-now-stated", &effect, PLAIN, "")), "a stated time is repeatable");
+        assert!(!run_stepper(&stepper("step-now-unstated", &effect, NO_TIME, "")), "control: the machine's clock was read");
+    }
+
+    #[test]
+    fn a_step_that_writes_a_time_in_the_machines_zone_is_never_kept() {
+        let zone = |zone: &str| arms(STEPPED, &format!("(set @entity.text (time/format @now \"HH:mm\" \"{zone}\"))"));
+        assert!(run_stepper(&stepper("step-utc", &zone("UTC"), PLAIN, "")), "control: a stated zone is repeatable");
+        assert!(!run_stepper(&stepper("step-local", &zone("local"), PLAIN, "")));
+    }
+
+    #[test]
+    fn a_step_that_draws_without_a_seed_is_never_kept_and_a_seeded_draw_is() {
+        let seeded = arms(STEPPED, "(prob/seed 42)\n        (set @entity.n (prob/uniform 0 1))");
+        assert!(run_stepper(&stepper("step-seeded", &seeded, PLAIN, "")), "a seeded draw repeats");
+        let drawn = arms(STEPPED, "(set @entity.n (prob/uniform 0 1))");
+        assert!(!run_stepper(&stepper("step-drawn", &drawn, PLAIN, "")), "control: the stream came from the host");
+        assert!(!run_stepper(&stepper("step-drawn-at", &drawn, PLAIN, "")), "edge: a stated time does not fix a draw");
+    }
+
+    #[test]
+    fn a_step_that_creates_a_row_is_kept_as_memory_counts_its_ids() {
+        let stated = arms(STEPPED_ROW, "(persist create Row { id: \"r1\", text: \"x\" })");
+        assert!(run_stepper(&stepper("step-stated-id", &stated, PLAIN, ", store: \"memory\"")), "nothing was drawn");
+        let minted = arms(STEPPED_ROW, "(persist create Row { text: \"x\" })");
+        assert!(run_stepper(&stepper("step-minted-id", &minted, PLAIN, ", store: \"memory\"")), "the id is the same in every run");
+    }
+
+    #[test]
+    fn a_live_or_costed_step_is_never_kept() {
+        let pure = arms(STEPPED, "(set @entity.text \"on\")");
+        assert!(run_stepper(&stepper("step-replay", &pure, PLAIN, ", live: false, cost: false")), "control: the plain replay");
+        assert!(!run_stepper(&stepper("step-live", &pure, PLAIN, ", live: true")), "a live run asks the machine");
+        assert!(!run_stepper(&stepper("step-cost", &pure, PLAIN, ", cost: true")), "a cost is measured, not repeated");
+    }
+
+    #[test]
+    fn a_kept_step_is_dropped_by_a_change_to_a_file_its_program_imports() {
+        let part = |title: &str| format!("app part [ version: \"1.0.0\", description: \"{title}\" ]\norbital PartOrbital {{\n  entity PartRow [runtime] {{\n    id : string!\n  }}\n  trait Part -> PartRow [client] {{\n    initial: idle\n    state idle {{\n      INIT -> idle\n    }}\n  }}\n  page \"/part\" -> Part\n}}\n");
+        let main = "app main [ version: \"1.0.0\", description: \"Main\" ]\norbital MainOrbital {\n  uses P from \"./part\"\n  entity MainRow [runtime] {\n    id : string!\n  }\n  trait Main = P.traits.Part { }\n  page \"/\" -> Main\n}\n";
+        let request = r#"{ orbital: "MainOrbital", trait: "Main", from: "idle", event: "INIT", payload: {}, now: 1800000000000 }"#;
+        let at = stepper("step-import", main, request, "");
+        let (program, cwd, file) = &at;
+        std::fs::write(cwd.join("part.lolo"), part("Part")).unwrap();
+        std::fs::write(file, main.replace("./part", &cwd.join("part").display().to_string())).unwrap();
+        assert!(run_stepper(&at));
+        std::fs::write(cwd.join("unrelated.lolo"), "not a program").unwrap();
+        assert!(stepper_slot(program, cwd, file).current().is_some(), "control: a file nobody read");
+        std::fs::write(cwd.join("part.lolo"), part("Another part")).unwrap();
+        assert!(stepper_slot(program, cwd, file).current().is_none(), "the imported file changed");
+    }
+
+    #[test]
+    fn a_kept_step_is_dropped_by_a_change_to_the_programs_catalog() {
+        let spoken = arms(STEPPED, "(render-ui main { type: \"typography\", content: (i18n/t \"greeting\") })")
+            .replace("version: \"1.0.0\",", "version: \"1.0.0\",\n  locales: [en],");
+        let at = stepper("step-catalog", &spoken, PLAIN, "");
+        let (program, cwd, file) = &at;
+        std::fs::create_dir_all(cwd.join("locales/en")).unwrap();
+        std::fs::write(cwd.join("locales/en/stepped.json"), r#"{"greeting":"Hello"}"#).unwrap();
+        assert!(run_stepper(&at));
+        std::fs::write(cwd.join("locales/en/other.json"), "{}").unwrap();
+        assert!(stepper_slot(program, cwd, file).current().is_some(), "control: another program's catalog");
+        std::fs::write(cwd.join("locales/en/stepped.json"), r#"{"greeting":"Hi"}"#).unwrap();
+        assert!(stepper_slot(program, cwd, file).current().is_none(), "the catalog changed");
+    }
+
     fn written(answer: &CommandAnswer) -> (String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         answer.write_to(&mut out, &mut err).unwrap();
